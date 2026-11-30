@@ -263,6 +263,14 @@ impl App {
         area: ratatui::layout::Size,
         redraw: &mut bool,
     ) -> Result<Value> {
+        if matches!(request, Request::Targets { .. } | Request::Start { .. })
+            && let Some(worktrees) = &self.worktrees
+        {
+            ensure!(
+                self.launch.workspace == worktrees.origin(),
+                "This Flimru window is set to another worktree. Switch its launcher back to the original checkout or open Flimru in the desired checkout."
+            );
+        }
         match request {
             Request::Targets { config_offset } => Ok(self.shared_targets(config_offset)),
             Request::Sessions { id: Some(id) } => Ok(summary(
@@ -353,7 +361,7 @@ impl App {
             bail!("{message}");
         }
         ensure!(
-            !self.quit_confirmation && !self.console_ui_owned(),
+            !self.quit_confirmation && !self.console_ui_owned() && !self.worktrees_open(),
             "Finish or dismiss the open Flimru dialog or console review, then retry."
         );
         let launch = &self.launch;
@@ -494,6 +502,10 @@ fn summary(run: &Run, instance: &str) -> Value {
         "outcome": run.outcome,
         "controls": controls,
         "animation_state": run.session.as_ref().map(|session| session.animations.label()),
+        "workspace": run.launch_source.as_ref().and_then(|source| source.workspace.to_str()),
+        "checkout": run.launch_source.as_ref().and_then(|source| source.checkout.as_deref()?.to_str()),
+        "launch_directory": run.launch_source.as_ref().and_then(|source| source.cwd.to_str()),
+        "worktree_label": run.launch_source.as_ref().and_then(|source| source.label.as_ref()),
     })
 }
 

@@ -4,6 +4,7 @@ use flimru::{
     device::Device,
     session::Session,
 };
+use std::path::PathBuf;
 
 pub const MAX_RUNS: usize = 8;
 pub type RunId = u64;
@@ -15,7 +16,17 @@ pub fn next_id() -> RunId {
     NEXT_RUN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+#[derive(Clone)]
+pub struct LaunchSource {
+    pub workspace: PathBuf,
+    pub checkout: Option<PathBuf>,
+    pub cwd: PathBuf,
+    pub label: Option<String>,
+}
+
 pub struct Run {
+    pub launch_source: Option<LaunchSource>,
+    pub uses_device: bool,
     pub id: RunId,
     pub max_columns: u16,
     pub history_capacity: usize,
@@ -41,6 +52,8 @@ impl Run {
     ) -> Self {
         Self {
             id: next_id(),
+            launch_source: None,
+            uses_device: true,
             max_columns: session.max_columns,
             history_capacity: Session::SCROLLBACK_CAPACITY,
             device,
@@ -72,6 +85,8 @@ impl Run {
         };
         Self {
             id: next_id(),
+            launch_source: None,
+            uses_device: true,
             max_columns: cols.max(1),
             history_capacity: 0,
             device,

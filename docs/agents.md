@@ -42,3 +42,8 @@ Reuse a matching session. Pass the exact device ID and launch name, or use the
 one-based `config_index` (`--config-index` in the CLI) for duplicate names.
 Save the session ID and pass the returned `cursor` on the next log read.
 Check logs for Flutter's reload or restart result.
+
+If you use the TUI's **Switch worktree** action, agents can still list and
+control the window's sessions by ID. To discover targets or start over MCP or
+the CLI, select the original checkout in the window, or open Flimru in the
+checkout where the agent wants to launch.

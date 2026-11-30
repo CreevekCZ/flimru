@@ -12,3 +12,4 @@ pub mod session;
 pub mod session_log;
 pub mod state;
 pub mod tool;
+pub mod worktrees;

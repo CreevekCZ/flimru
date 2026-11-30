@@ -197,6 +197,25 @@ in that device's console, and other instances can continue. Each addition uses
 its selected configuration's arguments and environment; fixed application/server
 ports in your configuration must support simultaneous runs.
 
+## Run from linked Git worktrees
+
+Press **w** in the device or configuration picker, click **Worktrees**, or
+choose **Actions → Switch worktree**. Filter the list by branch or path with
+**/**. Press **i** for the full checkout path and any reason it is unavailable.
+Use **Enter** to select the checkout and return to Devices. **r** refreshes the
+Git list after you add or remove a worktree.
+
+Flimru looks for the same relative Flutter project and launch file in the
+selected checkout. It resolves the Flutter SDK and FVM settings there unless
+you passed an explicit SDK override. Launches already running stay open and
+each tab shows its launch branch. To run two worktrees at once, choose
+different devices. If a device is occupied by a run from another worktree in
+the window, Flimru shows the conflict before launching.
+
+The CLI and MCP can inspect and control all sessions in the window by ID.
+For an agent to discover targets or start a new run, select the checkout where
+you opened Flimru. See [the agent guide](agents.md#run-from-any-flutter-checkout).
+
 ## Search and export console output
 
 Press **Ctrl+s** or choose **Actions → Search console** on a live, ended, or saved

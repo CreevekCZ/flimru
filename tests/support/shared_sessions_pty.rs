@@ -434,3 +434,136 @@ fn shared_ownership_is_project_scoped_and_start_errors_are_actionable() {
     assert!(String::from_utf8_lossy(&stale.stderr).contains("earlier or different"));
     reopened.quit();
 }
+
+fn git_worktree_fixture(cwd: &Path, args: &[&str]) {
+    succeeded(
+        Command::new("git")
+            .current_dir(cwd)
+            .args([
+                "-c",
+                "user.name=Flimru test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap(),
+    );
+}
+
+fn initialize_worktree_fixture(origin: &Path, sibling: &Path) {
+    git_worktree_fixture(origin, &["init", "-q", "-b", "main"]);
+    git_worktree_fixture(origin, &["add", "."]);
+    git_worktree_fixture(origin, &["commit", "-qm", "fixture"]);
+    git_worktree_fixture(
+        origin,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "feature/sibling",
+            sibling.to_str().unwrap(),
+        ],
+    );
+}
+
+#[test]
+fn worktree_picker_launches_each_checkout_and_keeps_the_original_run() {
+    let project = multi_project();
+    let origin = project.path();
+    let sibling_parent = tempfile::tempdir().unwrap();
+    let sibling = sibling_parent.path().join("sibling-checkout");
+    let tool = origin.join("fake-flutter");
+    let script = std::fs::read_to_string(&tool).unwrap().replace(
+        "stty raw -echo",
+        "stty raw -echo\nprintf 'CHECKOUT:%s\\r\\n' \"${PWD##*/}\"",
+    );
+    std::fs::write(&tool, script).unwrap();
+    initialize_worktree_fixture(origin, &sibling);
+
+    let mut tui = Terminal::start(origin, &origin.join("state.json"));
+    tui.until("Worktrees");
+    tui.until("Alpha");
+    tui.send(b"\r");
+    tui.until_control("Run");
+    tui.send(b"\r");
+    tui.until("READY:alpha");
+
+    tui.send(b"\x0e");
+    tui.until("Devices (2)");
+    tui.send(b"w");
+    tui.until("feature/sibling");
+    tui.send(b"\x1b[B\r");
+    tui.until("Choose a device for this worktree.");
+    tui.until("Devices (2)");
+    tui.send(b"\r");
+    tui.until_control("Run");
+    tui.send(b"\r");
+    tui.until("is in use by main in this window");
+
+    tui.send(b"\x1b");
+    tui.until("Devices (2)");
+    tui.send(b"\x1b[B\r");
+    tui.until_control("Run");
+    tui.send(b"\r");
+    tui.until("CHECKOUT:sibling-checkout");
+    tui.until("READY:beta");
+
+    let sessions = cli(&mut tui, origin, &["list"]);
+    let runs = sessions["sessions"].as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["worktree_label"], "main");
+    assert_eq!(runs[1]["worktree_label"], "feature/sibling");
+    assert_eq!(
+        runs[1]["launch_directory"],
+        sibling.canonicalize().unwrap().to_str().unwrap()
+    );
+    let original_id = runs[0]["id"].as_str().unwrap();
+    cli(&mut tui, origin, &["reload", original_id]);
+    tui.send(b"\x02");
+    tui.until("shortcut:alpha:r");
+    let logs = while_draining(&mut tui, || shell(origin, &["logs", original_id]));
+    assert!(succeeded(logs).contains("shortcut:alpha:r"));
+    tui.quit();
+}
+
+#[test]
+fn worktree_picker_refuses_to_launch_a_replacement_repository() {
+    let project = multi_project();
+    let origin = project.path();
+    let sibling_parent = tempfile::tempdir().unwrap();
+    let sibling = sibling_parent.path().join("sibling-checkout");
+    initialize_worktree_fixture(origin, &sibling);
+    let mut tui = Terminal::start(origin, &origin.join("state.json"));
+    tui.until("Worktrees");
+    tui.send(b"w");
+    tui.until("feature/sibling");
+    tui.send(b"\x1b[B\r");
+    tui.until("Choose a device for this worktree.");
+    tui.until("Devices (2)");
+
+    git_worktree_fixture(
+        origin,
+        &["worktree", "remove", "--force", sibling.to_str().unwrap()],
+    );
+    std::fs::create_dir_all(sibling.join(".vscode")).unwrap();
+    std::fs::copy(
+        origin.join(".vscode/launch.json"),
+        sibling.join(".vscode/launch.json"),
+    )
+    .unwrap();
+    git_worktree_fixture(&sibling, &["init", "-q", "-b", "unrelated"]);
+    git_worktree_fixture(&sibling, &["add", "."]);
+    git_worktree_fixture(&sibling, &["commit", "-qm", "replacement repository"]);
+
+    tui.send(b"\r");
+    tui.until_control("Run");
+    tui.send(b"\r");
+    tui.until("The Git checkout moved or was replaced.");
+    let sessions = cli(&mut tui, origin, &["list"]);
+    assert!(sessions["sessions"].as_array().unwrap().is_empty());
+    assert!(!origin.join("child.pid.alpha").exists());
+    tui.quit();
+}

@@ -11,6 +11,7 @@ mod shared;
 mod shortcuts;
 mod terminal_input;
 mod ui;
+mod worktree_picker;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -39,7 +40,7 @@ use flimru::{
 use shortcuts::Shortcut;
 use std::{
     io::IsTerminal,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -215,6 +216,8 @@ impl std::ops::Index<usize> for VisibleEntries<'_> {
 }
 
 pub(crate) struct App {
+    worktrees: Option<worktree_picker::Worktrees>,
+    refresh_interval: Duration,
     selection: Option<selection::Selection>,
     clipboard: clipboard::Clipboard,
     actions_open: bool,
@@ -412,8 +415,17 @@ fn main() -> Result<()> {
         ),
     };
     let ownit = !options.no_project_helpers && has_ownit_helpers(&workspace);
-    let discovery = Discovery::start(tool.clone(), Duration::from_secs(options.refresh_interval));
+    let refresh_interval = Duration::from_secs(options.refresh_interval);
+    let discovery = Discovery::start(tool.clone(), refresh_interval);
     let mut app = App {
+        worktrees: Some(worktree_picker::Worktrees::new(
+            workspace.clone(),
+            path.clone(),
+            options.flutter,
+            options.fvm,
+            !options.no_project_helpers,
+        )),
+        refresh_interval,
         selection: None,
         clipboard: clipboard::Clipboard::default(),
         actions_open: false,
@@ -1032,7 +1044,14 @@ impl App {
             source.configuration.as_deref(),
             source.outcome.as_deref(),
         );
-        let workspace = self.launch.workspace.clone();
+        let workspace = self
+            .runs
+            .iter()
+            .find(|run| run.id == source.id)
+            .and_then(|run| run.launch_source.as_ref())
+            .map(|source| source.workspace.clone())
+            .or_else(|| self.saved_launch_workspace(source.id))
+            .unwrap_or_else(|| self.launch.workspace.clone());
         let destination = match log_export::default_destination(&workspace, &metadata) {
             Ok(destination) => destination,
             Err(error) => {
@@ -1491,6 +1510,24 @@ impl App {
         (cols, rows): (u16, u16),
         shared: bool,
     ) -> Result<runs::RunId> {
+        let checkout = self.active_checkout();
+        let workspace = self.launch.workspace.clone();
+        if let Some(worktrees) = &self.worktrees
+            && workspace != worktrees.origin()
+        {
+            let checkout = checkout.context(
+                "The worktree is no longer available. Open Worktrees to choose another checkout.",
+            )?;
+            if let Some(reason) = checkout.unavailable {
+                bail!("{reason}. Open Worktrees to refresh.");
+            }
+            worktrees
+                .active_identity
+                .as_ref()
+                .context("The Git checkout needs to be selected again. Refresh worktrees.")?
+                .verify(&checkout.root)?;
+            ensure_sibling_launch(checkout, &worktrees.rows, &config, self.reload_error)?;
+        }
         let running = self.running_count();
         if running + devices.len() > runs::MAX_RUNS {
             bail!(
@@ -1498,35 +1535,67 @@ impl App {
                 runs::MAX_RUNS - running
             );
         }
-        if let Some(device) = devices.iter().find(|device| {
-            self.runs.iter().any(|run| {
-                run.session.is_some() && run.device.id == device.id && run.config == config.name
-            })
-        }) {
-            bail!(
-                "Already running: {} on {}. Choose another device or configuration.",
-                config.name,
-                device.name
-            );
+        for device in &devices {
+            if config.needs_device()
+                && let Some(source) = self.running_in_another_worktree(&device.id)
+            {
+                bail!(
+                    "{} is in use by {} in this window. Stop that run or choose another device.",
+                    device.name,
+                    source.label.as_deref().unwrap_or("another worktree")
+                );
+            }
+            for run in self
+                .runs
+                .iter()
+                .filter(|run| run.session.is_some() && run.device.id == device.id)
+            {
+                if run.config == config.name
+                    && run
+                        .launch_source
+                        .as_ref()
+                        .is_none_or(|source| source.workspace == workspace)
+                {
+                    bail!(
+                        "Already running: {} on {}. Choose another device or configuration.",
+                        config.name,
+                        device.name
+                    );
+                }
+            }
         }
+        let launch_source = runs::LaunchSource {
+            workspace: workspace.clone(),
+            checkout: checkout.map(|entry| entry.root.clone()),
+            cwd: config.cwd.clone(),
+            label: checkout.map(|entry| worktree_picker::display_text(&entry.name)),
+        };
         // Availability and launch share this all-target preflight and its plans.
         let mut next_runs = Vec::with_capacity(devices.len());
         for (device, plan) in devices.into_iter().zip(plans) {
-            let run = match Session::start(&plan, rows.saturating_sub(9), cols.saturating_sub(3)) {
-                Ok(mut session) => {
-                    if config.is_test() {
-                        session.animations = flimru::animation::AnimationControl::new(false);
+            let mut run =
+                match Session::start(&plan, rows.saturating_sub(9), cols.saturating_sub(3)) {
+                    Ok(mut session) => {
+                        if config.is_test() {
+                            session.animations = flimru::animation::AnimationControl::new(false);
+                        }
+                        runs::Run::running(
+                            device,
+                            config.name.clone(),
+                            session,
+                            plan.hot_capabilities,
+                        )
                     }
-                    runs::Run::running(device, config.name.clone(), session, plan.hot_capabilities)
-                }
-                Err(error) => runs::Run::failed(
-                    device,
-                    config.name.clone(),
-                    format!("{error:#}"),
-                    rows.saturating_sub(9),
-                    cols.saturating_sub(3),
-                ),
-            };
+                    Err(error) => runs::Run::failed(
+                        device,
+                        config.name.clone(),
+                        format!("{error:#}"),
+                        rows.saturating_sub(9),
+                        cols.saturating_sub(3),
+                    ),
+                };
+            run.launch_source = Some(launch_source.clone());
+            run.uses_device = config.needs_device();
             next_runs.push(run);
         }
         let first = next_runs
@@ -1566,13 +1635,160 @@ impl App {
         self.last_log_max_columns = 1;
         self.last_log_scrollback = 0;
         self.last_log_offset = 0;
-        self.saved.last_device = Some(added_device);
-        self.saved.last_config = Some(config.name.clone());
+        if let Some(worktrees) = &mut self.worktrees
+            && workspace != worktrees.origin()
+        {
+            worktrees.remember(workspace, added_device, config.name.clone());
+        } else {
+            self.saved.last_device = Some(added_device);
+            self.saved.last_config = Some(config.name.clone());
+        }
         self.active_config = config.name;
         self.save();
         self.status = format!("{} session(s) running.", self.running_count());
         self.switch_run(first_new);
         Ok(first_id)
+    }
+
+    fn has_worktrees(&self) -> bool {
+        self.worktrees
+            .as_ref()
+            .is_some_and(|worktrees| worktrees.project.is_some())
+    }
+
+    fn has_linked_worktrees(&self) -> bool {
+        self.worktrees
+            .as_ref()
+            .is_some_and(|worktrees| worktrees.rows.len() > 1)
+    }
+
+    fn running_in_another_worktree(&self, device: &str) -> Option<&runs::LaunchSource> {
+        self.runs.iter().find_map(|run| {
+            if run.session.is_some() && run.uses_device && run.device.id == device {
+                run.launch_source
+                    .as_ref()
+                    .filter(|source| source.workspace != self.launch.workspace)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn active_checkout(&self) -> Option<&flimru::worktrees::Checkout> {
+        self.worktrees.as_ref()?.checkout(&self.launch.workspace)
+    }
+
+    fn worktrees_open(&self) -> bool {
+        self.worktrees
+            .as_ref()
+            .is_some_and(worktree_picker::Worktrees::is_open)
+    }
+
+    fn open_worktrees(&mut self) {
+        if self.diagnostics_open || self.console_ui_owned() {
+            return;
+        }
+        if let Some(worktrees) = &mut self.worktrees {
+            worktrees.open(&self.launch.workspace);
+        }
+    }
+
+    fn recent_device(&self) -> Option<&str> {
+        if let Some(worktrees) = &self.worktrees
+            && self.launch.workspace != worktrees.origin()
+        {
+            return worktrees
+                .recent(&self.launch.workspace)
+                .map(|(device, _)| device.as_str());
+        }
+        self.saved.last_device.as_deref()
+    }
+
+    fn recent_config(&self) -> Option<&str> {
+        if let Some(worktrees) = &self.worktrees
+            && self.launch.workspace != worktrees.origin()
+        {
+            return worktrees
+                .recent(&self.launch.workspace)
+                .map(|(_, config)| config.as_str());
+        }
+        self.saved.last_config.as_deref()
+    }
+
+    fn saved_worktree_label(&self) -> Option<&str> {
+        #[cfg(unix)]
+        {
+            self.last_session
+                .as_ref()?
+                .launch_source
+                .as_ref()?
+                .label
+                .as_deref()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    fn saved_launch_workspace(&self, id: runs::RunId) -> Option<PathBuf> {
+        #[cfg(unix)]
+        {
+            let run = self.last_session.as_ref().filter(|run| run.id == id)?;
+            run.launch_source
+                .as_ref()
+                .map(|source| source.workspace.clone())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = id;
+            None
+        }
+    }
+
+    fn advance_worktrees(&mut self) -> bool {
+        let Some(worktrees) = &mut self.worktrees else {
+            return false;
+        };
+        let (changed, prepared) = worktrees.poll(&self.launch.workspace);
+        let Some(prepared) = prepared else {
+            return changed;
+        };
+        let reloader = match ConfigReloader::new(
+            prepared.launch.path.clone(),
+            prepared.launch.workspace.clone(),
+        ) {
+            Ok(reloader) => reloader,
+            Err(error) => {
+                worktrees.set_error(format!("Could not watch the new launch file: {error}"));
+                return true;
+            }
+        };
+        worktrees.active_identity = Some(prepared.identity);
+        worktrees.close();
+        self.retain_consoles |= !self.runs.is_empty();
+        self.back();
+        self.launch = Arc::new(prepared.launch);
+        self.tool = prepared.tool;
+        self.ownit = prepared.ownit;
+        self.config_reloader = Some(reloader);
+        self.reload_generation = 0;
+        self.manual_reload_pending = None;
+        self.reload_input_drain_pending = true;
+        self.reload_error = None;
+        self.availability_view = Default::default();
+        self.discovery = Discovery::start(self.tool.clone(), self.refresh_interval);
+        self.discovered.clear();
+        self.devices.clear();
+        self.marked_devices.clear();
+        self.device_index = 0;
+        self.config_index = 0;
+        self.device_list_offset = 0;
+        self.config_list_offset = 0;
+        self.busy = true;
+        self.status = "Choose a device for this worktree.".into();
+        self.merge();
+        true
     }
 
     fn pinned(&self) -> Vec<String> {
@@ -1718,7 +1934,7 @@ impl App {
                     .get(self.device_index)
                     .map(|d| d.id.clone())
             })
-            .or(self.saved.last_device.clone());
+            .or_else(|| self.recent_device().map(str::to_owned));
         self.devices = merge_devices(&self.discovered, &self.saved.favorites, &self.pinned());
         for device in &mut self.devices {
             if !device.available
@@ -2082,7 +2298,8 @@ impl App {
     }
 
     fn tick(&mut self) -> Result<Update> {
-        let mut changed = self.advance_config_reload();
+        let mut changed = self.advance_worktrees();
+        changed |= self.advance_config_reload();
         changed |= self
             .review
             .as_mut()
@@ -2154,6 +2371,7 @@ impl App {
             let running = self.running_count();
             self.status = format!("{running} session(s) running.");
             if !self.retain_consoles
+                && !self.worktrees_open()
                 && running == 0
                 && self.runs.len() == 1
                 && self.reviewed_source() != self.runs.first().map(|run| run.id)
@@ -2234,6 +2452,16 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
             self.actions_open = false;
             self.quit_confirmation = true;
+            return Ok(false);
+        }
+        if let Some(worktrees) = &mut self.worktrees
+            && worktrees.is_open()
+        {
+            worktrees.key(
+                key,
+                &self.launch.workspace,
+                ratatui::layout::Rect::new(0, 0, cols, rows),
+            );
             return Ok(false);
         }
         if self.batch_report.is_some() {
@@ -2569,6 +2797,10 @@ impl App {
                 return Ok(false);
             }
         }
+        if key.code == KeyCode::Char('w') && key.modifiers.is_empty() && self.has_worktrees() {
+            self.open_worktrees();
+            return Ok(false);
+        }
         let index = if self.page == Page::Devices {
             &mut self.device_index
         } else {
@@ -2666,10 +2898,8 @@ impl App {
                     }
                     let configs = self.visible_entries();
                     let index = self
-                        .saved
-                        .last_config
-                        .as_ref()
-                        .and_then(|name| configs.iter().position(|c| &c.name == name))
+                        .recent_config()
+                        .and_then(|name| configs.iter().position(|c| c.name == name))
                         .unwrap_or(0);
                     drop(configs);
                     self.set_config_selection(index);
@@ -2684,8 +2914,62 @@ impl App {
     }
 }
 
+fn ensure_sibling_launch(
+    checkout: &flimru::worktrees::Checkout,
+    rows: &[flimru::worktrees::Checkout],
+    config: &flimru::config::LaunchConfig,
+    reload_error: Option<ReloadError>,
+) -> Result<()> {
+    if let Some(error) = reload_error {
+        bail!("{error} Reload the worktree's launch configurations before running.");
+    }
+    for path in [&checkout.workspace, &checkout.launch] {
+        let resolved = path
+            .canonicalize()
+            .context("The Flutter workspace or launch file is missing. Refresh worktrees.")?;
+        if !resolved.starts_with(&checkout.root) {
+            bail!(
+                "The Flutter workspace or launch file resolves outside this worktree. Refresh worktrees."
+            );
+        }
+    }
+    for (label, path) in std::iter::once(("Working directory", config.cwd.as_path())).chain(
+        config
+            .program
+            .as_deref()
+            .filter(|program| *program != "test")
+            .map(|program| ("Dart entry point", Path::new(program))),
+    ) {
+        if let Ok(resolved) = path.canonicalize() {
+            if resolved.to_str().is_none() {
+                bail!("{label} needs a UTF-8 path for this worktree.");
+            }
+            if rows
+                .iter()
+                .filter(|row| resolved.starts_with(&row.root))
+                .max_by_key(|row| row.root.as_os_str().len())
+                .is_some_and(|row| row.root != checkout.root)
+            {
+                bail!(
+                    "{label} resolves into another Git worktree: {}",
+                    resolved.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 impl App {
     fn paste(&mut self, text: &str) {
+        if let Some(worktrees) = &mut self.worktrees
+            && worktrees.is_open()
+        {
+            if !self.quit_confirmation {
+                worktrees.paste(text);
+            }
+            return;
+        }
         if self.batch_report.is_some() {
             return;
         }
@@ -2799,6 +3083,12 @@ impl App {
             {
                 return self.activate(action, area);
             }
+            return Ok(false);
+        }
+        if let Some(worktrees) = &mut self.worktrees
+            && worktrees.is_open()
+        {
+            worktrees.mouse(event, area, &self.launch.workspace);
             return Ok(false);
         }
         if self.batch_report.is_some() {
@@ -3151,6 +3441,10 @@ impl App {
             MouseAction::Devices => {
                 self.retain_consoles |= !self.runs.is_empty();
                 self.back();
+                return Ok(false);
+            }
+            MouseAction::Worktrees => {
+                self.open_worktrees();
                 return Ok(false);
             }
             MouseAction::AddSession => {
@@ -3538,6 +3832,8 @@ mod tests {
         ]}"#, &workspace.join("launch.json"), &workspace).unwrap();
         let discovery = Discovery::start(tool.clone(), Duration::from_secs(3600));
         let mut app = App {
+            worktrees: None,
+            refresh_interval: Duration::from_secs(10),
             selection: None,
             clipboard: clipboard::Clipboard::default(),
             actions_open: false,

@@ -11,8 +11,8 @@ use ratatui::{
     },
 };
 
-const ACCENT: Color = Color::Rgb(96, 210, 225);
-const MUTED: Color = Color::Rgb(151, 163, 180);
+pub(super) const ACCENT: Color = Color::Rgb(96, 210, 225);
+pub(super) const MUTED: Color = Color::Rgb(151, 163, 180);
 const GREEN: Color = Color::Rgb(128, 214, 159);
 const PANEL: Color = Color::Rgb(22, 28, 39);
 
@@ -76,6 +76,7 @@ pub enum MouseAction {
     Devices,
     StopAll,
     AddSession,
+    Worktrees,
     FocusToolbar(usize),
 }
 
@@ -111,6 +112,17 @@ pub fn available_actions(app: &App) -> Vec<ActionItem> {
         Shortcut::AddSession.label(),
         MouseAction::AddSession,
     );
+    if app.has_worktrees() && !owns_console_ui {
+        add(
+            "Switch worktree",
+            if matches!(app.page, Page::Devices | Page::Configs) {
+                "w"
+            } else {
+                ""
+            },
+            MouseAction::Worktrees,
+        );
+    }
     if app.last_operation.is_some() {
         add("Operation details", "", MouseAction::OperationDetails);
     }
@@ -588,6 +600,9 @@ fn toolbar_buttons(app: &App, compact: bool) -> Vec<Button> {
     match app.page {
         Page::Devices => {
             add("Next".into(), MouseAction::NextOrRun);
+            if app.has_linked_worktrees() {
+                add("Worktrees".into(), MouseAction::Worktrees);
+            }
             add(
                 format!(
                     "Multi{}{}",
@@ -638,6 +653,9 @@ fn toolbar_buttons(app: &App, compact: bool) -> Vec<Button> {
                     .into(),
                     MouseAction::ExplainConfiguration,
                 );
+            }
+            if app.has_linked_worktrees() {
+                add("Worktrees".into(), MouseAction::Worktrees);
             }
             add(
                 if app.show_unavailable {
@@ -812,7 +830,15 @@ fn session_tabs(app: &App, area: Rect) -> Vec<Control> {
             let (state, name) = match app.runs.get(index) {
                 Some(run) => (
                     if run.session.is_some() { "●" } else { "○" },
-                    format!("{} · {}", run.device.name, run.config),
+                    if let Some(label) = run
+                        .launch_source
+                        .as_ref()
+                        .and_then(|source| source.label.as_deref())
+                    {
+                        format!("{label} · {}", run.device.name)
+                    } else {
+                        format!("{} · {}", run.device.name, run.config)
+                    },
                 ),
                 None => ("○", app.active_config.clone()),
             };
@@ -1236,6 +1262,19 @@ pub fn draw_content(frame: &mut Frame, app: &App) {
         .file_name()
         .unwrap_or_default()
         .to_string_lossy();
+    let project = if matches!(app.page, Page::Devices | Page::Configs)
+        && app.has_linked_worktrees()
+        && let Some(checkout) = app.active_checkout()
+    {
+        let label = crate::worktree_picker::display_text(&checkout.name);
+        if area.width < 54 {
+            label
+        } else {
+            format!("{project} · {label}")
+        }
+    } else {
+        project.into_owned()
+    };
     let badge = if app.busy {
         if area.width < 60 {
             "Scanning"
@@ -1365,7 +1404,12 @@ pub fn draw_content(frame: &mut Frame, app: &App) {
                     run.outcome.as_ref().map(|_| run.offset),
                     parts[2],
                     &format!(
-                        " {} · {}{} ",
+                        " {}{} · {}{} ",
+                        run.launch_source
+                            .as_ref()
+                            .and_then(|source| source.label.as_deref())
+                            .map(|label| format!("{label} · "))
+                            .unwrap_or_default(),
                         run.config,
                         run.device.name,
                         run.outcome
@@ -1388,6 +1432,7 @@ pub fn draw_content(frame: &mut Frame, app: &App) {
                     && !app.help
                     && !app.actions_open
                     && !app.quit_confirmation
+                    && !app.worktrees_open()
                     && run.session.is_some()
                     && app
                         .selection
@@ -1412,7 +1457,13 @@ pub fn draw_content(frame: &mut Frame, app: &App) {
                     app.last_log_scrollback,
                     Some(app.last_log_offset),
                     parts[2],
-                    &format!(" Last console · {} ", app.active_config),
+                    &format!(
+                        " Last console · {}{} ",
+                        app.saved_worktree_label()
+                            .map(|label| format!("{label} · "))
+                            .unwrap_or_default(),
+                        app.active_config
+                    ),
                 );
             }
         }
@@ -1628,12 +1679,15 @@ pub fn draw_overlays(frame: &mut Frame, app: &App) {
     if app.actions_open {
         actions_overlay(frame, app);
     }
+    if let Some(worktrees) = &app.worktrees {
+        worktrees.draw(frame, &app.launch.workspace, &app.runs);
+    }
     if app.quit_confirmation {
         quit_overlay(frame, app);
     }
 }
 
-fn panel(title: String) -> Block<'static> {
+pub(super) fn panel(title: String) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
         .title(Line::styled(title, Style::default().fg(MUTED)))
@@ -1694,20 +1748,31 @@ fn picker(frame: &mut Frame, app: &App, area: Rect) {
                     ]),
                     Line::from(vec![
                         Span::raw("   "),
-                        Span::styled(
-                            format!(
-                                "{} · {}",
-                                device.platform,
-                                if device.available {
-                                    "available"
-                                } else if device.favorite {
-                                    "saved · try now"
-                                } else {
-                                    "configured · try now"
-                                }
-                            ),
-                            Style::default().fg(if device.available { GREEN } else { MUTED }),
-                        ),
+                        if let Some(source) = app.running_in_another_worktree(&device.id) {
+                            Span::styled(
+                                format!(
+                                    "{} · in use by {}",
+                                    device.platform,
+                                    source.label.as_deref().unwrap_or("another worktree")
+                                ),
+                                Style::default().fg(Color::Yellow),
+                            )
+                        } else {
+                            Span::styled(
+                                format!(
+                                    "{} · {}",
+                                    device.platform,
+                                    if device.available {
+                                        "available"
+                                    } else if device.favorite {
+                                        "saved · try now"
+                                    } else {
+                                        "configured · try now"
+                                    }
+                                ),
+                                Style::default().fg(if device.available { GREEN } else { MUTED }),
+                            )
+                        },
                     ]),
                 ])
             })
