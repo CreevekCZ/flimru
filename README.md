@@ -4,6 +4,27 @@ Pick a device, run a Flutter launch configuration, and hot reload from your term
 
 ![Flimru device picker with iPhone and Pixel simulators selected](docs/screenshots/device-picker.png)
 
+## Features
+
+- **Find devices.** Discover Flutter targets in the background, save favorites,
+  and filter the device list with your keyboard or mouse.
+- **Use your launch configurations.** Run Flutter apps and tests from VS Code's
+  `.vscode/launch.json` with FVM support. Flimru reloads configuration changes
+  automatically and explains why a configuration is unavailable.
+- **Run up to eight sessions.** Launch on multiple devices, add sessions while
+  others are running, and switch between independent console tabs.
+- **Switch Git worktrees.** Pick a linked checkout to use its launch
+  configurations and SDK. Existing sessions keep running, and their tabs show
+  the branches they launched from.
+- **Control live runs.** Hot reload, hot restart, and open DevTools on
+  supported runs. Reload or restart all eligible sessions together, or slow
+  animations in a supported debug or profile app.
+- **Search and export console output.** Search retained logs, filter recognized
+  errors and warnings, copy selected text, and export logs as plain text.
+- **Share sessions with coding agents.** Use MCP or the `flimru session` CLI
+  to start runs from the window's original checkout. List sessions across
+  worktrees and use their IDs to inspect them, read logs, reload, restart, or stop.
+
 ## Install
 
 **Homebrew on Apple Silicon**
