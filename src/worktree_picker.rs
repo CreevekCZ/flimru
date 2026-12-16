@@ -12,7 +12,7 @@ use flimru::worktree_group::token_for;
 use flimru::{
     config::LaunchFile,
     project,
-    tool::{FlutterTool, has_ownit_helpers},
+    tool::{FlutterTool, has_designed_for_ipad_runner},
     worktrees::{Checkout, CheckoutIdentity, Project},
 };
 use ratatui::{
@@ -31,7 +31,7 @@ pub struct Prepared {
     pub checkout: Checkout,
     pub launch: LaunchFile,
     pub tool: FlutterTool,
-    pub ownit: bool,
+    pub ipad_runner: bool,
     pub identity: VerifiedCheckout,
 }
 
@@ -484,13 +484,13 @@ impl Worktrees {
                     checkout.validate_paths(project::is_builtin(&launch))?;
                 }
                 let tool = FlutterTool::resolve(&checkout.workspace, sdk.as_deref(), fvm)?;
-                let ownit = helpers && has_ownit_helpers(&checkout.workspace);
+                let ipad_runner = helpers && has_designed_for_ipad_runner(&checkout.workspace);
                 identity.verify(&checkout.root)?;
                 Ok(Box::new(Prepared {
                     checkout,
                     launch,
                     tool,
-                    ownit,
+                    ipad_runner,
                     identity,
                 }))
             })())

@@ -27,9 +27,9 @@ pub fn assess(
     entry: &SourceEntry,
     tool: &FlutterTool,
     targets: &[&Device],
-    ownit: bool,
+    ipad_runner: bool,
 ) -> Assessment {
-    assess_with_catalog(launch, entry, tool, targets, ownit, None)
+    assess_with_catalog(launch, entry, tool, targets, ipad_runner, None)
 }
 
 /// Reuse the picker snapshot for background previews. Launch preflight
@@ -39,7 +39,7 @@ pub fn assess_with_catalog(
     entry: &SourceEntry,
     tool: &FlutterTool,
     targets: &[&Device],
-    ownit: bool,
+    ipad_runner: bool,
     catalog: Option<&Catalog>,
 ) -> Assessment {
     let mut assessment = Assessment {
@@ -78,11 +78,6 @@ pub fn assess_with_catalog(
             "Device-less tests run once. Select a single target or Flutter tests (no device).",
         ));
     }
-    let flags: Vec<_> = config.options().collect();
-    let solana = flags.iter().enumerate().any(|(i, flag)| {
-        (flag.as_str() == "--flavor" && flags.get(i + 1).is_some_and(|f| f.contains("Solana")))
-            || (flag.starts_with("--flavor=") && flag.contains("Solana"))
-    });
     let platforms = if config.needs_device() && !targets.is_empty() {
         catalog.map_or_else(
             || Platforms::detect(&launch.workspace, &config.cwd),
@@ -125,19 +120,7 @@ pub fn assess_with_catalog(
                 "This device supports debug mode only. Choose Debug or another device.",
             );
         }
-        if ownit && solana && !target.platform.starts_with("android") {
-            block(
-                "adapter",
-                "The project adapter requires Android for this flavor.",
-            );
-        }
-        if ownit && target.id == "macos" && config.device_id.as_deref() != Some("macos") {
-            block(
-                "adapter",
-                "The project adapter requires an explicit macos deviceId for this target.",
-            );
-        }
-        if ownit && target.id == "mac-designed-for-ipad" && config.is_test() {
+        if ipad_runner && target.id == "mac-designed-for-ipad" && config.is_test() {
             block(
                 "adapter",
                 "The Designed for iPad runner does not support tests.",
@@ -153,13 +136,13 @@ pub fn assess_with_catalog(
             targets.iter().map(|device| device.id.as_str()).collect()
         };
         for id in ids {
-            match tool.plan_with_tasks(config, id, ownit, tasks.clone()) {
+            match tool.plan_with_tasks(config, id, ipad_runner, tasks.clone()) {
                 Ok(plan) if !targets.is_empty() => assessment.plans.push(plan),
                 Ok(_) => {}
                 Err(_) => {
                     let mut reason = Diagnostic::new(
                         "plan",
-                        "Cannot plan this launch. Check argument values and required project helper scripts.",
+                        "Cannot plan this launch. Check the arguments and any required device runner.",
                     );
                     reason.target = targets
                         .iter()

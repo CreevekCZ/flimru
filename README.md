@@ -11,7 +11,8 @@ Pick a device, run a Flutter launch configuration, and hot reload from your term
   Discover Flutter targets in the background and filter by name, platform or ID.
 - **Use your launch configurations.** Run Flutter apps and tests from VS Code's
   `.vscode/launch.json` with FVM support. Flimru reloads configuration changes
-  automatically and explains why a configuration is unavailable.
+  automatically and explains why a configuration is unavailable. Use
+  `preLaunchTask` for setup commands that must succeed before Flutter starts.
 - **Run simple projects without a launch file.** For a Flutter app with
   `pubspec.yaml` and `lib/main.dart`, Flimru provides read-only Debug, Profile,
   and Release options. Use **Custom run** for a one-off entry point, mode, or
@@ -29,6 +30,8 @@ Pick a device, run a Flutter launch configuration, and hot reload from your term
   animations in a supported debug or profile app.
 - **Search and export console output.** Search retained logs, filter recognized
   errors and warnings, copy selected text, and export logs as plain text.
+  Failed runs show an error summary. Flimru keeps a private, redacted history
+  of the last ten finished runs per checkout on Unix.
 - **Share sessions with coding agents.** MCP and `flimru session` work without
   an open Flimru terminal. Linked worktrees of the same Flutter project share
   one background owner. Agents can select a worktree per run. Open `flimru`

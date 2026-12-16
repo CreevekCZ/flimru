@@ -211,7 +211,7 @@ pub fn owner(workspace: PathBuf, settings: Settings) -> Result<()> {
                     app.switch_catalog(
                         Arc::new(prepared.launch),
                         prepared.tool,
-                        prepared.ownit,
+                        prepared.ipad_runner,
                         Some(watcher),
                     );
                     app.input_queue_idle();
@@ -311,22 +311,22 @@ pub fn owner(workspace: PathBuf, settings: Settings) -> Result<()> {
 pub(super) struct Origin {
     launch: Arc<LaunchFile>,
     tool: FlutterTool,
-    ownit: bool,
+    ipad_runner: bool,
 }
 
 impl Origin {
-    pub(super) fn new(launch: LaunchFile, tool: FlutterTool, ownit: bool) -> Self {
+    pub(super) fn new(launch: LaunchFile, tool: FlutterTool, ipad_runner: bool) -> Self {
         Self {
             launch: Arc::new(launch),
             tool,
-            ownit,
+            ipad_runner,
         }
     }
     pub(super) fn from_app(app: &App) -> Self {
         Self {
             launch: app.launch.clone(),
             tool: app.tool.clone(),
-            ownit: app.ownit,
+            ipad_runner: app.ipad_runner,
         }
     }
 
@@ -350,8 +350,8 @@ impl Origin {
             );
         }
         ensure!(
-            !expected.no_helpers || !self.ownit,
-            "The active workspace has project helpers enabled."
+            !expected.no_helpers || !self.ipad_runner,
+            "The active workspace has the Designed for iPad runner enabled."
         );
         Ok(())
     }
@@ -371,7 +371,7 @@ impl Origin {
         app.switch_catalog(
             self.launch.clone(),
             self.tool.clone(),
-            self.ownit,
+            self.ipad_runner,
             watcher.ok(),
         );
         if let Err(error) = app.refresh_catalog() {

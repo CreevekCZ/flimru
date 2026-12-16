@@ -24,6 +24,8 @@ pub struct RunCommand {
     pub hot_capabilities: HotCapabilities,
 }
 
+const IPAD_RUNNER_SCRIPT: &str = "scripts/run_mac_designed_for_ipad.sh";
+
 fn on_path(name: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
@@ -99,10 +101,10 @@ impl FlutterTool {
         &self,
         config: &LaunchConfig,
         device: &str,
-        ownit_compat: bool,
+        ipad_runner: bool,
     ) -> Result<RunCommand> {
         let tasks = self.pre_launch_tasks(config)?;
-        self.plan_with_tasks(config, device, ownit_compat, tasks)
+        self.plan_with_tasks(config, device, ipad_runner, tasks)
     }
 
     pub fn pre_launch_tasks(&self, config: &LaunchConfig) -> Result<crate::tasks::Tasks> {
@@ -119,21 +121,21 @@ impl FlutterTool {
         &self,
         config: &LaunchConfig,
         device: &str,
-        ownit_compat: bool,
+        ipad_runner: bool,
         tasks: crate::tasks::Tasks,
     ) -> Result<RunCommand> {
         if !config.cwd.is_dir() {
             bail!("Working directory does not exist: {}", config.cwd.display());
         }
         let flutter_args = config.flutter_args(device)?;
-        let custom_runner = ownit_compat && device == "mac-designed-for-ipad";
+        let custom_runner = ipad_runner && device == "mac-designed-for-ipad";
         let capture_vm_service = !config.is_test() && config.mode() != "release" && !custom_runner;
         let mut executable = self.executable.clone();
         let mut args = self.prefix.clone();
         args.extend(flutter_args);
 
         if custom_runner {
-            let helper = self.workspace.join("scripts/run_mac_designed_for_ipad.sh");
+            let helper = self.workspace.join(IPAD_RUNNER_SCRIPT);
             if !helper.is_file() {
                 bail!("Designed for iPad runner is missing: {}", helper.display());
             }
@@ -153,47 +155,6 @@ impl FlutterTool {
             args.insert(0, helper.to_string_lossy().into_owned());
         }
 
-        if ownit_compat {
-            let guard = self.workspace.join("scripts/check_secrets.sh");
-            let mut files = Vec::new();
-            let options = before_separator(&args);
-            for (index, arg) in options.iter().enumerate() {
-                if let Some(file) = arg.strip_prefix("--dart-define-from-file=") {
-                    files.push(file.to_owned());
-                } else if arg == "--dart-define-from-file" {
-                    files.push(
-                        options
-                            .get(index + 1)
-                            .context("--dart-define-from-file needs a path")?
-                            .clone(),
-                    );
-                }
-            }
-            if !files.is_empty() {
-                if !guard.is_file() {
-                    bail!("OWNIT secrets guard is missing: {}", guard.display());
-                }
-                // Fixed shell program; all project paths and Flutter arguments are positional.
-                // Never interpolate launch.json text into shell source.
-                let script = "set -e\nguard=$1; count=$2; shift 2\nwhile [ \"$count\" -gt 0 ]; do /bin/bash \"$guard\" \"$1\"; shift; count=$((count - 1)); done\nexec \"$@\"";
-                let mut wrapped = vec![
-                    "-c".into(),
-                    script.into(),
-                    "flimru".into(),
-                    guard.to_string_lossy().into_owned(),
-                    files.len().to_string(),
-                ];
-                wrapped.extend(
-                    files
-                        .into_iter()
-                        .map(|file| config.cwd.join(file).to_string_lossy().into_owned()),
-                );
-                wrapped.push(executable.to_string_lossy().into_owned());
-                wrapped.extend(args);
-                executable = PathBuf::from("/bin/sh");
-                args = wrapped;
-            }
-        }
         Ok(RunCommand {
             tasks,
             executable,
@@ -206,11 +167,8 @@ impl FlutterTool {
     }
 }
 
-pub fn has_ownit_helpers(workspace: &Path) -> bool {
-    workspace.join("scripts/check_secrets.sh").is_file()
-        && workspace
-            .join("scripts/run_mac_designed_for_ipad.sh")
-            .is_file()
+pub fn has_designed_for_ipad_runner(workspace: &Path) -> bool {
+    workspace.join(IPAD_RUNNER_SCRIPT).is_file()
 }
 
 pub(crate) fn before_separator(args: &[String]) -> &[String] {
@@ -265,10 +223,10 @@ mod tests {
     use crate::config::LaunchFile;
 
     #[test]
-    fn app_arguments_do_not_change_helpers_or_hot_capabilities() {
+    fn app_arguments_do_not_change_hot_capabilities() {
         let tmp = tempfile::tempdir().unwrap();
         let launch = LaunchFile::parse(
-            r#"{"configurations":[{"name":"App","toolArgs":["--"],"args":["--release","--machine","--flavor","Solana","--dart-define-from-file=x"]}]}"#,
+            r#"{"configurations":[{"name":"App","toolArgs":["--"],"args":["--release","--machine","--flavor","demo","--dart-define-from-file=x"]}]}"#,
             &tmp.path().join("launch.json"), tmp.path(),
         ).unwrap();
         let tool = FlutterTool {
@@ -350,18 +308,16 @@ mod tests {
     }
 
     #[test]
-    fn hot_capabilities_follow_launch_options_and_actual_adapter_not_tool_names_or_guards() {
+    fn hot_capabilities_follow_the_launch_options_and_runner() {
         use crate::batch_commands::{HotCapabilities::*, HotExclusion};
         let directory = tempfile::tempdir().unwrap();
         let workspace = directory.path();
         std::fs::create_dir(workspace.join("scripts")).unwrap();
-        for script in ["run_mac_designed_for_ipad.sh", "check_secrets.sh"] {
-            std::fs::write(workspace.join("scripts").join(script), "").unwrap();
-        }
+        std::fs::write(workspace.join(IPAD_RUNNER_SCRIPT), "").unwrap();
         let launch = LaunchFile::parse(
             r#"{"configurations":[
             {"name":"Release test profile custom label"},
-            {"name":"Guarded","args":["--dart-define-from-file=secret.env"]},
+            {"name":"With defines","args":["--dart-define-from-file=secret.env"]},
             {"name":"Profile","flutterMode":"profile"},
             {"name":"Tests","program":"test"}
         ]}"#,
@@ -403,47 +359,51 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
-    fn guard_keeps_arguments_literal_and_failure_blocks_flutter() {
+    fn legacy_setup_scripts_do_not_wrap_flutter_and_the_ipad_runner_is_independent() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = directory.path();
         std::fs::create_dir(workspace.join("scripts")).unwrap();
-        let guard = workspace.join("scripts/check_secrets.sh");
-        std::fs::write(&guard, "printf '%s' \"$1\" > \"$GUARD_LOG\"\n").unwrap();
-        let marker = workspace.join("MUST_NOT_EXIST");
-        let log = workspace.join("guard.log");
-        let raw = serde_json::json!({"configurations":[{"name":"guarded","args":["--dart-define-from-file", "secrets/a file.env", format!("--dart-define=PAYLOAD=$(touch {})", marker.display())], "env":{"GUARD_LOG":log}}]}).to_string();
-        let launch = LaunchFile::parse(&raw, &workspace.join("launch.json"), workspace).unwrap();
+        std::fs::write(workspace.join("scripts/check_secrets.sh"), "exit 9").unwrap();
+        assert!(!has_designed_for_ipad_runner(workspace));
+        std::fs::remove_file(workspace.join("scripts/check_secrets.sh")).unwrap();
+        std::fs::write(workspace.join(IPAD_RUNNER_SCRIPT), "").unwrap();
+        assert!(has_designed_for_ipad_runner(workspace));
+
+        let launch = LaunchFile::parse(
+            r#"{"configurations":[{"name":"With defines","args":[
+                "--dart-define-from-file","secrets/a file.env","--dart-define=VALUE=$(command)"
+            ]}]}"#,
+            &workspace.join("launch.json"),
+            workspace,
+        )
+        .unwrap();
+        let config = &launch.configurations[0];
         let tool = FlutterTool {
             executable: "/bin/echo".into(),
-            prefix: vec![],
+            prefix: vec!["flutter".into()],
             workspace: workspace.into(),
         };
-        let plan = tool
-            .plan(&launch.configurations[0], "device with spaces", true)
-            .unwrap();
-        let run = || {
-            Command::new(&plan.executable)
-                .args(&plan.args)
-                .envs(&plan.env)
-                .current_dir(&plan.cwd)
-                .output()
-                .unwrap()
-        };
-        let output = run();
-        assert!(output.status.success());
-        assert!(!marker.exists());
+        let normal = tool.plan(config, "device with spaces", true).unwrap();
+        assert_eq!(normal.executable, tool.executable);
         assert_eq!(
-            std::fs::read_to_string(&log).unwrap(),
-            workspace.join("secrets/a file.env").to_string_lossy()
+            normal.args,
+            [
+                "flutter",
+                "run",
+                "--device-id",
+                "device with spaces",
+                "--dart-define-from-file",
+                "secrets/a file.env",
+                "--dart-define=VALUE=$(command)"
+            ]
         );
-        let text = String::from_utf8(output.stdout).unwrap();
-        assert!(text.contains("--device-id device with spaces"));
-        assert!(text.contains("PAYLOAD=$(touch"));
-        std::fs::write(&guard, "echo guard-blocked >&2\nexit 9\n").unwrap();
-        let blocked = run();
-        assert_eq!(blocked.status.code(), Some(9));
-        assert!(blocked.stdout.is_empty());
+        let ipad = tool.plan(config, "mac-designed-for-ipad", true).unwrap();
+        assert_eq!(ipad.executable, Path::new("/bin/bash"));
+        assert_eq!(Path::new(&ipad.args[0]), workspace.join(IPAD_RUNNER_SCRIPT));
+        assert_eq!(ipad.args[1..], normal.args[4..]);
+        let disabled = tool.plan(config, "mac-designed-for-ipad", false).unwrap();
+        assert_eq!(disabled.executable, normal.executable);
+        assert_eq!(disabled.args[3], "mac-designed-for-ipad");
     }
 }

@@ -45,7 +45,7 @@ automatically. `--state /path/to/state.json` overrides the favorites file, and
 `--refresh-interval 10` changes the background device refresh interval (in
 seconds, minimum 2). `--launch path/to/launch.json` selects a launch file
 explicitly; relative paths are resolved from the project. `--no-project-helpers`
-disables project-specific OWNIT helpers.
+disables the checkout’s optional Designed for iPad runner.
 
 If `.vscode/launch.json` is missing, Flimru looks for the Flutter SDK dependency
 in `pubspec.yaml` and an app entry point at `lib/main.dart`. It offers Debug
@@ -393,11 +393,11 @@ configuration when supplied.
 
 `deviceId` pins a configuration to its matching target, so it is offered only
 when that device is selected. Widgetbook configurations commonly pin a nested
-`cwd` to `widgetbook` and use the `web-server` target. On OWNIT projects, the
-automatic adapter preserves `scripts/check_secrets.sh` for
-`--dart-define-from-file` and `scripts/run_mac_designed_for_ipad.sh` for My Mac
-(Designed for iPad) on Apple Silicon. Solana configurations are offered only
-to Android devices. Helpers are enabled only when both scripts are present.
+`cwd` to `widgetbook` and use the `web-server` target. On Apple Silicon, a checkout can provide
+`scripts/run_mac_designed_for_ipad.sh` for **My Mac (Designed for iPad)**.
+This runner takes Flutter build arguments and performs the build and launch
+itself. Use `preLaunchTask` for project setup or validation such as checking
+input files before the launch.
 
 ### Pre-launch tasks
 

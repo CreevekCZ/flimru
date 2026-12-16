@@ -417,13 +417,14 @@ impl Router {
         let (launch, tool) = settings.catalog(workspace)?;
         row.validate_paths(project::is_builtin(&launch))?;
         identity.verify(&row.root)?;
-        let ownit = !settings.no_project_helpers && flimru::tool::has_ownit_helpers(workspace);
+        let ipad_runner =
+            !settings.no_project_helpers && flimru::tool::has_designed_for_ipad_runner(workspace);
         Ok(Some(Box::new(crate::worktree_picker::Prepared {
             checkout: row.clone(),
             identity,
             launch,
             tool,
-            ownit,
+            ipad_runner,
         })))
     }
 
@@ -458,9 +459,9 @@ impl Router {
                 && let Some(expected) = wire.requirements.take()
             {
                 let (launch, tool) = settings.catalog(&dest.workspace)?;
-                let ownit = !settings.no_project_helpers
-                    && flimru::tool::has_ownit_helpers(&dest.workspace);
-                owner::Origin::new(launch, tool, ownit).check(expected)?;
+                let ipad_runner = !settings.no_project_helpers
+                    && flimru::tool::has_designed_for_ipad_runner(&dest.workspace);
+                owner::Origin::new(launch, tool, ipad_runner).check(expected)?;
             }
             return Ok(());
         }

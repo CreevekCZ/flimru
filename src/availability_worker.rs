@@ -18,7 +18,7 @@ struct Job {
     platforms: Arc<Catalog>,
     tool: FlutterTool,
     targets: Vec<Device>,
-    ownit: bool,
+    ipad_runner: bool,
 }
 struct Shared {
     job: Mutex<Option<Job>>,
@@ -59,7 +59,7 @@ impl Worker {
         platforms: Arc<Catalog>,
         tool: FlutterTool,
         targets: Vec<Device>,
-        ownit: bool,
+        ipad_runner: bool,
     ) {
         self.shared.generation.store(generation, Ordering::Release);
         let mut job = self
@@ -73,7 +73,7 @@ impl Worker {
             platforms,
             tool,
             targets,
-            ownit,
+            ipad_runner,
         });
         self.shared.ready.notify_one();
     }
@@ -156,7 +156,7 @@ fn run(shared: Arc<Shared>, sender: mpsc::SyncSender<Results>) {
                 entry,
                 &job.tool,
                 &targets,
-                job.ownit,
+                job.ipad_runner,
                 Some(&job.platforms),
             );
             assessment.plans.clear();

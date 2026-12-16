@@ -306,7 +306,8 @@ impl App {
         )?;
         let entry = launch.entries.first().context("Missing custom entry")?;
         let targets = self.targets();
-        let assessment = availability::assess(&launch, entry, &self.tool, &targets, self.ownit);
+        let assessment =
+            availability::assess(&launch, entry, &self.tool, &targets, self.ipad_runner);
         if let Some(reason) = assessment.reasons.first() {
             bail!("{}", reason.display());
         }
@@ -356,7 +357,7 @@ mod tests {
         fs::create_dir(workspace.join("lib")).unwrap();
         fs::write(workspace.join("lib/staging.dart"), "void main() {}\n").unwrap();
         let mut app = crate::tests::app();
-        app.ownit = false;
+        app.ipad_runner = false;
         app.tool.workspace = workspace.clone();
         app.launch = Arc::new(
             project::load(&workspace.join(".vscode/launch.json"), &workspace, false).unwrap(),

@@ -3390,7 +3390,7 @@ mod tests {
                 "selected-pending",
             ] {
                 let mut app = crate::tests::app();
-                app.ownit = false;
+                app.ipad_runner = false;
                 app.selected_device = Some(Device {
                     id: "selected-target".into(),
                     name: "Selected phone 界".into(),
@@ -3634,7 +3634,7 @@ mod tests {
                 "blocked-explanation-scrolled",
             ] {
                 let mut app = crate::tests::app();
-                app.ownit = false;
+                app.ipad_runner = false;
                 let mut warning_source = serde_json::Map::new();
                 warning_source.insert("name".into(), "Many warnings".into());
                 for i in 0..40 {

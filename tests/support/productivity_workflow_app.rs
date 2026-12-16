@@ -4,7 +4,7 @@ use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, layout::Rect, styl
 
 fn fixture(area: Rect) -> App {
     let mut app = crate::tests::app();
-    app.ownit = false;
+    app.ipad_runner = false;
     app.page = Page::Configs;
     app.show_unavailable = true;
     app.selected_device = Some(app.devices[0].clone());

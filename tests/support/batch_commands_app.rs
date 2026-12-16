@@ -86,7 +86,7 @@ fn fixture(directory: &Path) -> App {
     let mut app = crate::tests::app();
     app.page = Page::Console;
     app.retain_consoles = true;
-    app.ownit = false;
+    app.ipad_runner = false;
     app.runs
         .push(live(directory, "first", HotCapabilities::Supported, true));
     until(&mut app, |app| {
@@ -133,7 +133,7 @@ fn batch_hot_launch_capabilities_remain_stored_across_catalog_edits() {
     )
     .unwrap();
     let mut app = crate::tests::app();
-    app.ownit = false;
+    app.ipad_runner = false;
     app.tool = FlutterTool {
         executable,
         prefix: vec![],
@@ -477,7 +477,7 @@ fn batch_hot_tiny_global_quit_is_visible_above_batch_export_and_operation_detail
         for (width, height) in [(33, 12), (34, 11), (24, 10)] {
             let area = Rect::new(0, 0, width, height);
             let mut app = crate::tests::app();
-            app.ownit = false;
+            app.ipad_runner = false;
             app.page = Page::Console;
             app.retain_consoles = true;
             Arc::make_mut(&mut app.launch).workspace = directory.path().to_owned();

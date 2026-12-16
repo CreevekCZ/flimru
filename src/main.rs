@@ -39,7 +39,7 @@ use flimru::{
     platforms, project,
     session::Session,
     state::{self, State},
-    tool::{FlutterTool, has_ownit_helpers},
+    tool::{FlutterTool, has_designed_for_ipad_runner},
 };
 use shortcuts::Shortcut;
 use std::{
@@ -106,7 +106,7 @@ struct Settings {
     /// Override the favorites/settings file.
     #[arg(long)]
     state: Option<PathBuf>,
-    /// Disable automatic use of OWNIT's secrets guard and Designed-for-iPad helper.
+    /// Run without the checkout's optional Designed for iPad runner.
     #[arg(long)]
     no_project_helpers: bool,
     /// Start in multi-device selection mode (up to eight devices per batch).
@@ -190,7 +190,7 @@ struct AvailabilityView {
     generation: u64,
     worker: Option<availability_worker::Worker>,
     targets: Vec<(String, String, String, flimru::device::DeviceModes)>,
-    ownit: bool,
+    ipad_runner: bool,
     assessments: std::collections::HashMap<usize, Assessment>,
     synchronous_overrides: std::collections::HashSet<usize>,
     desired_source: Option<usize>,
@@ -265,6 +265,8 @@ pub(crate) struct App {
     history_writer: flimru::run_history::Writer,
     #[cfg(unix)]
     history_view: Option<history_view::View>,
+    #[cfg(test)]
+    _state_dir: Option<tempfile::TempDir>,
     persistence_enabled: bool,
     discovered: Vec<Device>,
     devices: Vec<Device>,
@@ -286,7 +288,7 @@ pub(crate) struct App {
     searching: bool,
     busy: bool,
     status: String,
-    ownit: bool,
+    ipad_runner: bool,
     runs: Vec<runs::Run>,
     active_run: usize,
     retain_consoles: bool,
@@ -331,7 +333,7 @@ impl PendingWorktreeLaunch {
         &self,
         launch: &LaunchFile,
         tool: &FlutterTool,
-        ownit: bool,
+        ipad_runner: bool,
     ) -> Result<(flimru::config::LaunchConfig, Vec<flimru::tool::RunCommand>)> {
         // A one-off entry is relative to the chosen checkout. Revalidate it
         // there and plan with that checkout's SDK and helper settings.
@@ -373,7 +375,7 @@ impl PendingWorktreeLaunch {
             entry
         };
         let targets = self.devices.iter().collect::<Vec<_>>();
-        let assessment = availability::assess(launch, entry, tool, &targets, ownit);
+        let assessment = availability::assess(launch, entry, tool, &targets, ipad_runner);
         if !assessment.runnable() {
             let reasons = assessment
                 .reasons
@@ -544,7 +546,7 @@ fn main() -> Result<()> {
                 entry,
                 &tool,
                 &[],
-                !settings.no_project_helpers && has_ownit_helpers(&workspace),
+                !settings.no_project_helpers && has_designed_for_ipad_runner(&workspace),
             );
             for reason in assessment.reasons {
                 println!("    Cannot launch: {}", reason.display());
@@ -585,7 +587,7 @@ fn load_app(settings: &Settings, workspace: PathBuf, interactive: bool) -> Resul
             format!("{error:#}. Favorites will not be saved until this file is repaired."),
         ),
     };
-    let ownit = !settings.no_project_helpers && has_ownit_helpers(&workspace);
+    let ipad_runner = !settings.no_project_helpers && has_designed_for_ipad_runner(&workspace);
     let refresh_interval = Duration::from_secs(settings.refresh_interval);
     let discovery = Discovery::start(tool.clone(), refresh_interval);
     let mut app = App {
@@ -635,6 +637,8 @@ fn load_app(settings: &Settings, workspace: PathBuf, interactive: bool) -> Resul
         history_writer: Default::default(),
         #[cfg(unix)]
         history_view: None,
+        #[cfg(test)]
+        _state_dir: None,
         persistence_enabled,
         discovered: vec![],
         devices: vec![],
@@ -656,7 +660,7 @@ fn load_app(settings: &Settings, workspace: PathBuf, interactive: bool) -> Resul
         searching: false,
         busy: true,
         status,
-        ownit,
+        ipad_runner,
         runs: vec![],
         active_run: 0,
         retain_consoles: false,
@@ -1667,8 +1671,13 @@ impl App {
             return;
         };
         let presented_runnable = self.assessment(entry).runnable();
-        let assessment =
-            availability::assess(&self.launch, entry, &self.tool, &self.targets(), self.ownit);
+        let assessment = availability::assess(
+            &self.launch,
+            entry,
+            &self.tool,
+            &self.targets(),
+            self.ipad_runner,
+        );
         self.cache_assessment(entry, assessment.clone(), true);
         if !presented_runnable || !assessment.runnable() {
             let source_index = entry.source_index;
@@ -2090,7 +2099,7 @@ impl App {
         self.switch_catalog(
             Arc::new(prepared.launch),
             prepared.tool,
-            prepared.ownit,
+            prepared.ipad_runner,
             Some(reloader),
         );
         true
@@ -2100,14 +2109,14 @@ impl App {
         &mut self,
         launch: Arc<LaunchFile>,
         tool: FlutterTool,
-        ownit: bool,
+        ipad_runner: bool,
         reloader: Option<ConfigReloader>,
     ) {
         self.retain_consoles |= !self.runs.is_empty();
         self.back();
         self.launch = launch;
         self.tool = tool;
-        self.ownit = ownit;
+        self.ipad_runner = ipad_runner;
         self.config_reloader = reloader;
         self.reload_generation = 0;
         self.manual_reload_pending = None;
@@ -2141,7 +2150,7 @@ impl App {
         }
         let Some(prepared) = prepared else {
             // Discovery confirmed the workspace is outside Git.
-            let (config, plans) = pending.prepare(&self.launch, &self.tool, self.ownit)?;
+            let (config, plans) = pending.prepare(&self.launch, &self.tool, self.ipad_runner)?;
             return self.launch_on_checkout(
                 config,
                 pending.devices.clone(),
@@ -2153,7 +2162,8 @@ impl App {
                 },
             );
         };
-        let (config, plans) = pending.prepare(&prepared.launch, &prepared.tool, prepared.ownit)?;
+        let (config, plans) =
+            pending.prepare(&prepared.launch, &prepared.tool, prepared.ipad_runner)?;
         let worktrees = self
             .worktrees
             .as_ref()
@@ -2205,7 +2215,7 @@ impl App {
             .collect();
         ids.extend(self.marked_devices.iter().map(|d| d.id.clone()));
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if self.ownit {
+        if self.ipad_runner {
             ids.push("mac-designed-for-ipad".into());
         }
         if self.launch.configurations.iter().any(|c| !c.needs_device()) {
@@ -2553,7 +2563,7 @@ impl App {
             .as_ref()
             .is_none_or(|old| !Arc::ptr_eq(old, &identity))
             || view.targets != targets
-            || view.ownit != self.ownit
+            || view.ipad_runner != self.ipad_runner
         {
             drop(view);
             let mut view = self.availability_view.borrow_mut();
@@ -2573,14 +2583,14 @@ impl App {
                 self.platforms.clone(),
                 self.tool.clone(),
                 self.targets().into_iter().cloned().collect(),
-                self.ownit,
+                self.ipad_runner,
             );
             *view = AvailabilityView {
                 catalog: Some(identity),
                 generation,
                 worker: Some(worker),
                 targets,
-                ownit: self.ownit,
+                ipad_runner: self.ipad_runner,
                 desired_source,
                 visible_dirty: true,
                 ..Default::default()
@@ -4564,11 +4574,12 @@ mod tests {
         };
         let launch = LaunchFile::parse(r#"{"configurations":[
             {"name":"Ordinary","deviceId":"android-device"},
-            {"name":"Solana","toolArgs":["--flavor"],"args":["devSolana"],"deviceId":"android-device"},
+            {"name":"Profile variant","toolArgs":["--flavor"],"args":["dev"],"deviceId":"android-device"},
             {"name":"Unit tests","program":"test"},
             {"name":"Integration tests","program":"integration_test/app_test.dart"}
         ]}"#, &workspace.join("launch.json"), &workspace).unwrap();
         let discovery = Discovery::start(tool.clone(), Duration::from_secs(3600));
+        let state_dir = tempfile::tempdir().unwrap();
         let mut app = App {
             #[cfg(unix)]
             detach: false,
@@ -4598,7 +4609,8 @@ mod tests {
             tool,
             discovery,
             saved: State::default(),
-            state_path: workspace.join("unused-state.json"),
+            state_path: state_dir.path().join("unused-state.json"),
+            _state_dir: Some(state_dir),
             #[cfg(unix)]
             history_writer: Default::default(),
             #[cfg(unix)]
@@ -4624,7 +4636,7 @@ mod tests {
             searching: false,
             busy: false,
             status: String::new(),
-            ownit: true,
+            ipad_runner: true,
             runs: vec![],
             active_run: 0,
             retain_consoles: false,
@@ -4653,7 +4665,7 @@ mod tests {
 
     fn reload_test_app(raw: &str) -> App {
         let mut app = app();
-        app.ownit = false;
+        app.ipad_runner = false;
         app.launch =
             Arc::new(LaunchFile::parse(raw, &app.launch.path, &app.launch.workspace).unwrap());
         app.selected_device = Some(app.devices[0].clone());
@@ -5356,7 +5368,7 @@ mod tests {
     fn adding_sessions_evicts_only_completed_histories_and_enforces_capacity() {
         let mut app = app();
         app.multi = true;
-        app.ownit = false;
+        app.ipad_runner = false;
         let workspace = app.launch.workspace.clone();
         app.launch = Arc::new(
             LaunchFile::parse(
@@ -5541,7 +5553,7 @@ mod tests {
     fn batch_validation_precedes_start_and_spawn_errors_have_separate_consoles() {
         let mut app = app();
         app.multi = true;
-        app.ownit = false;
+        app.ipad_runner = false;
         let device = app
             .devices
             .iter()
@@ -5726,9 +5738,15 @@ mod tests {
                 .unwrap()
                 .clone(),
         );
+        Arc::make_mut(&mut app.launch).configurations[1].flutter_mode = Some("profile".into());
+        app.selected_device.as_mut().unwrap().modes = flimru::device::DeviceModes::DebugOnly;
         app.page = Page::Configs;
         app.settle_availability();
-        assert!(!app.visible_entries().iter().any(|c| c.name == "Solana"));
+        assert!(
+            !app.visible_entries()
+                .iter()
+                .any(|c| c.name == "Profile variant")
+        );
         app.discovered = vec![Device {
             id: "android-device".into(),
             name: "Pixel".into(),
@@ -5743,7 +5761,11 @@ mod tests {
             app.selected_device.as_ref().unwrap().platform,
             "android-arm64"
         );
-        assert!(app.visible_entries().iter().any(|c| c.name == "Solana"));
+        assert!(
+            app.visible_entries()
+                .iter()
+                .any(|c| c.name == "Profile variant")
+        );
         assert_eq!(app.visible_entries()[app.config_index].name, "Ordinary");
     }
 
@@ -6104,7 +6126,7 @@ mod tests {
     #[test]
     fn rejected_rows_block_keyboard_pointer_and_paste_and_diagnostics_need_no_device() {
         let mut app = app();
-        app.ownit = false;
+        app.ipad_runner = false;
         let workspace = app.launch.workspace.clone();
         app.launch = Arc::new(
             LaunchFile::parse(
@@ -6188,7 +6210,7 @@ mod tests {
         let cwd = directory.path().join("launch-directory");
         std::fs::create_dir(&cwd).unwrap();
         let mut app = app();
-        app.ownit = false;
+        app.ipad_runner = false;
         app.selected_device = Some(app.devices[0].clone());
         app.launch = Arc::new(
             LaunchFile::parse(
@@ -6246,7 +6268,7 @@ mod tests {
     #[test]
     fn unchanged_discovery_preserves_rejected_duplicate_source_and_explanation() {
         let mut app = app();
-        app.ownit = false;
+        app.ipad_runner = false;
         let workspace = app.launch.workspace.clone();
         app.launch = Arc::new(LaunchFile::parse(
             r#"{"configurations":[{"name":"Duplicate"},{"name":"Duplicate","type":"unsupported"}]}"#,
@@ -6295,7 +6317,7 @@ mod tests {
                 std::fs::remove_dir(&cwd).unwrap();
             }
             let mut app = app();
-            app.ownit = false;
+            app.ipad_runner = false;
             app.tool.executable = executable.clone();
             app.selected_device = Some(app.devices[0].clone());
             app.page = Page::Configs;
@@ -6412,7 +6434,7 @@ mod tests {
     #[cfg(unix)]
     fn large_catalog_presentation_stays_responsive_while_live_pty_is_drained() {
         let mut app = app();
-        app.ownit = false;
+        app.ipad_runner = false;
         app.show_unavailable = true;
         app.selected_device = Some(app.devices[0].clone());
         app.page = Page::Configs;
@@ -6541,7 +6563,7 @@ mod tests {
     #[test]
     fn hidden_unavailable_selection_survives_target_context_and_partial_async_fill() {
         let mut app = app();
-        app.ownit = false;
+        app.ipad_runner = false;
         let workspace = app.launch.workspace.clone();
         app.launch = Arc::new(
             LaunchFile::parse(
@@ -6627,7 +6649,7 @@ mod tests {
             "mouse",
         ] {
             let mut app = app();
-            app.ownit = false;
+            app.ipad_runner = false;
             app.page = Page::Configs;
             app.selected_device = Some(app.devices[0].clone());
             let workspace = app.launch.workspace.clone();
@@ -6707,7 +6729,7 @@ mod tests {
                 std::fs::create_dir(&cwd).unwrap();
             }
             let mut app = app();
-            app.ownit = false;
+            app.ipad_runner = false;
             app.selected_device = Some(app.devices[0].clone());
             app.page = Page::Configs;
             app.show_unavailable = true;
@@ -6793,7 +6815,7 @@ mod tests {
     #[test]
     fn source_selection_apply_helper_preserves_an_explicit_empty_selection_through_merge() {
         let mut app = app();
-        app.ownit = false;
+        app.ipad_runner = false;
         app.page = Page::Configs;
         app.selected_device = Some(app.devices[0].clone());
         let workspace = app.launch.workspace.clone();
@@ -6826,7 +6848,7 @@ mod tests {
     #[test]
     fn selected_diagnostics_isolate_entry_warnings_keep_file_warnings_and_bound_extreme_text() {
         let mut app = app();
-        app.ownit = false;
+        app.ipad_runner = false;
         app.page = Page::Configs;
         app.show_unavailable = true;
         app.selected_device = Some(app.devices[0].clone());
@@ -6923,7 +6945,7 @@ mod tests {
     #[cfg(unix)]
     fn rejected_catalog_diagnostics_are_bounded_while_a_live_pty_is_drained() {
         let mut app = app();
-        app.ownit = false;
+        app.ipad_runner = false;
         app.show_unavailable = true;
         app.page = Page::Configs;
         app.selected_device = Some(app.devices[0].clone());

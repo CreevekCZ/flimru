@@ -124,15 +124,15 @@ fn all_targets_share_preflight_and_receive_target_specific_reasons() {
     assert!(!assess(&launch, &launch.entries[3], &tool, &[&tester], false).runnable());
     assert!(!assess(&launch, &launch.entries[0], &tool, &[&tester], false).runnable());
     let flavor = assess(&launch, &launch.entries[2], &tool, &[&phone, &other], true);
-    assert_eq!(flavor.reasons[0].code, "adapter");
-    assert_eq!(flavor.reasons[0].target.as_deref(), Some("Target other"));
+    assert!(flavor.runnable());
+    assert!(flavor.reasons.is_empty());
     let shared = assess(&launch, &launch.entries[3], &tool, &[&phone, &other], false);
     assert!(shared.runnable());
     assert_eq!(shared.plans.len(), 2);
     assert_eq!(shared.plans[0].args, ["run", "--device-id", "phone"]);
     assert_eq!(shared.plans[1].args, ["run", "--device-id", "other"]);
     let macos = target("macos", "macos");
-    assert!(!assess(&launch, &launch.entries[3], &tool, &[&macos], true).runnable());
+    assert!(assess(&launch, &launch.entries[3], &tool, &[&macos], true).runnable());
     let designed = target("mac-designed-for-ipad", "ios");
     assert!(!assess(&launch, &launch.entries[3], &tool, &[&designed], true).runnable());
 }

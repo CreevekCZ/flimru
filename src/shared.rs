@@ -629,7 +629,8 @@ impl App {
         };
         let device = self.devices.iter().find(|device| device.id == start.device)
             .context("Unknown device ID. List launch targets for exact IDs and wait for device discovery if needed.")?;
-        let assessment = availability::assess(launch, entry, &self.tool, &[device], self.ownit);
+        let assessment =
+            availability::assess(launch, entry, &self.tool, &[device], self.ipad_runner);
         if !assessment.runnable() {
             let reasons = assessment
                 .reasons
