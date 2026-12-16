@@ -2,6 +2,7 @@
 use crate::{
     config::{Diagnostic, LaunchFile, SourceEntry},
     device::Device,
+    platforms::{Catalog, Platforms},
     tool::{FlutterTool, RunCommand},
 };
 
@@ -27,6 +28,19 @@ pub fn assess(
     tool: &FlutterTool,
     targets: &[&Device],
     ownit: bool,
+) -> Assessment {
+    assess_with_catalog(launch, entry, tool, targets, ownit, None)
+}
+
+/// Reuse the picker snapshot for background previews. Launch preflight
+/// always checks the destination again, even if discovery hasn't refreshed.
+pub fn assess_with_catalog(
+    launch: &LaunchFile,
+    entry: &SourceEntry,
+    tool: &FlutterTool,
+    targets: &[&Device],
+    ownit: bool,
+    catalog: Option<&Catalog>,
 ) -> Assessment {
     let mut assessment = Assessment {
         pending: false,
@@ -60,12 +74,30 @@ pub fn assess(
             "Device-less tests run once. Select a single target or Flutter tests (no device).",
         ));
     }
-    let flags: Vec<_> = config.tool_args.iter().chain(&config.args).collect();
+    let flags: Vec<_> = config.options().collect();
     let solana = flags.iter().enumerate().any(|(i, flag)| {
         (flag.as_str() == "--flavor" && flags.get(i + 1).is_some_and(|f| f.contains("Solana")))
             || (flag.starts_with("--flavor=") && flag.contains("Solana"))
     });
+    let platforms = if config.needs_device() && !targets.is_empty() {
+        catalog.map_or_else(
+            || Platforms::detect(&launch.workspace, &config.cwd),
+            |catalog| catalog.for_config(config),
+        )
+    } else {
+        Platforms::default()
+    };
     for target in targets {
+        if let Some(platform) = platforms.incompatible(target) {
+            let mut reason = Diagnostic::new(
+                "platform",
+                format!(
+                    "Incompatible device. This Flutter project does not support {platform}. Choose another device or enable that platform in the project."
+                ),
+            );
+            reason.target = Some(target.name.clone());
+            assessment.reasons.push(reason);
+        }
         let mut block = |code, message| {
             let mut reason = Diagnostic::new(code, message);
             reason.target = Some(target.name.clone());
@@ -81,6 +113,12 @@ pub fn assess(
             block(
                 "device",
                 "This configuration needs a device. Select a physical device or emulator.",
+            );
+        }
+        if !config.is_test() && !target.modes.supports(config.mode()) {
+            block(
+                "mode",
+                "This device supports debug mode only. Choose Debug or another device.",
             );
         }
         if ownit && solana && !target.platform.starts_with("android") {

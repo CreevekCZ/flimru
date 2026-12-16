@@ -105,11 +105,7 @@ impl FlutterTool {
         }
         let flutter_args = config.flutter_args(device)?;
         let custom_runner = ownit_compat && device == "mac-designed-for-ipad";
-        let capture_vm_service = !config.is_test()
-            && !flutter_args
-                .iter()
-                .any(|arg| matches!(arg.as_str(), "--release" | "--release=true"))
-            && !custom_runner;
+        let capture_vm_service = !config.is_test() && config.mode() != "release" && !custom_runner;
         let mut executable = self.executable.clone();
         let mut args = self.prefix.clone();
         args.extend(flutter_args);
@@ -125,7 +121,10 @@ impl FlutterTool {
             // The helper accepts flutter build flags and owns device selection.
             args = config.flutter_args(device)?;
             args.remove(0);
-            if let Some(index) = args.iter().position(|arg| arg == "--device-id") {
+            if let Some(index) = before_separator(&args)
+                .iter()
+                .position(|arg| arg == "--device-id")
+            {
                 args.drain(index..=index + 1);
             }
             executable = PathBuf::from("/bin/bash");
@@ -135,12 +134,14 @@ impl FlutterTool {
         if ownit_compat {
             let guard = self.workspace.join("scripts/check_secrets.sh");
             let mut files = Vec::new();
-            for (index, arg) in args.iter().enumerate() {
+            let options = before_separator(&args);
+            for (index, arg) in options.iter().enumerate() {
                 if let Some(file) = arg.strip_prefix("--dart-define-from-file=") {
                     files.push(file.to_owned());
                 } else if arg == "--dart-define-from-file" {
                     files.push(
-                        args.get(index + 1)
+                        options
+                            .get(index + 1)
                             .context("--dart-define-from-file needs a path")?
                             .clone(),
                     );
@@ -189,7 +190,28 @@ pub fn has_ownit_helpers(workspace: &Path) -> bool {
             .is_file()
 }
 
+pub(crate) fn before_separator(args: &[String]) -> &[String] {
+    args.split(|arg| arg == "--").next().unwrap_or_default()
+}
+
 impl RunCommand {
+    pub fn flavor(&self) -> Option<&str> {
+        let mut args = before_separator(&self.args)
+            .iter()
+            .map(String::as_str)
+            .peekable();
+        let mut flavor = None;
+        while let Some(arg) = args.next() {
+            if let Some(value) = arg.strip_prefix("--flavor=") {
+                flavor = Some(value);
+            } else if arg == "--flavor" && args.peek().is_some_and(|value| !value.starts_with('-'))
+            {
+                flavor = args.next();
+            }
+        }
+        flavor.filter(|value| !value.is_empty())
+    }
+
     /// Display only. The actual command always uses separate argument tokens.
     pub fn display(&self) -> String {
         let mut redact_next = false;
@@ -218,6 +240,24 @@ impl RunCommand {
 mod tests {
     use super::*;
     use crate::config::LaunchFile;
+
+    #[test]
+    fn app_arguments_do_not_change_helpers_or_hot_capabilities() {
+        let tmp = tempfile::tempdir().unwrap();
+        let launch = LaunchFile::parse(
+            r#"{"configurations":[{"name":"App","toolArgs":["--"],"args":["--release","--machine","--flavor","Solana","--dart-define-from-file=x"]}]}"#,
+            &tmp.path().join("launch.json"), tmp.path(),
+        ).unwrap();
+        let tool = FlutterTool {
+            executable: "/bin/echo".into(),
+            prefix: vec![],
+            workspace: tmp.path().to_owned(),
+        };
+        let plan = tool.plan(&launch.configurations[0], "phone", true).unwrap();
+        assert!(plan.capture_vm_service);
+        assert_eq!(plan.flavor(), None);
+        assert_eq!(plan.hot_capabilities, HotCapabilities::Supported);
+    }
 
     #[test]
     fn vm_service_capture_is_only_enabled_for_supported_app_runs() {

@@ -1,14 +1,17 @@
 use std::{
     collections::HashMap,
+    fs, io,
     path::{Path, PathBuf},
     thread::{self, JoinHandle},
 };
 
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+#[cfg(unix)]
+use flimru::worktree_group::token_for;
 use flimru::{
     config::LaunchFile,
-    config_reload::load_bounded,
+    project,
     tool::{FlutterTool, has_ownit_helpers},
     worktrees::{Checkout, CheckoutIdentity, Project},
 };
@@ -17,7 +20,7 @@ use ratatui::{
     layout::{Position, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Clear, Paragraph},
+    widgets::{Clear, Paragraph, Wrap},
 };
 
 use crate::ui::{ACCENT, MUTED, panel};
@@ -25,45 +28,136 @@ use crate::ui::{ACCENT, MUTED, panel};
 const QUERY_LIMIT: usize = 512;
 
 pub struct Prepared {
+    pub checkout: Checkout,
     pub launch: LaunchFile,
     pub tool: FlutterTool,
     pub ownit: bool,
-    pub identity: CheckoutIdentity,
+    pub identity: VerifiedCheckout,
+}
+
+#[cfg(not(unix))]
+pub type VerifiedCheckout = CheckoutIdentity;
+
+#[cfg(unix)]
+pub struct VerifiedCheckout {
+    git: CheckoutIdentity,
+    project: Project,
+    row: Checkout,
+    token: String,
+}
+
+#[cfg(unix)]
+impl VerifiedCheckout {
+    pub fn from_listing(
+        git: CheckoutIdentity,
+        project: &Project,
+        row: &Checkout,
+        token: String,
+    ) -> Self {
+        Self {
+            git,
+            project: project.clone(),
+            row: row.clone(),
+            token,
+        }
+    }
+
+    pub fn verify(&self, root: &Path) -> Result<()> {
+        self.git.verify(root)?;
+        verify_listed_token(&self.token, token_for(&self.project, &self.row))
+    }
+}
+
+#[cfg(unix)]
+fn verify_listed_token(expected: &str, observed: Result<String>) -> Result<()> {
+    let message = "Worktree changed since it was listed";
+    anyhow::ensure!(
+        observed.context(message)? == expected,
+        "{message}. Refresh worktrees and select it again."
+    );
+    Ok(())
+}
+
+struct Listing {
+    project: Project,
+    rows: Vec<Checkout>,
+    #[cfg(unix)]
+    tokens: HashMap<PathBuf, String>,
 }
 
 enum JobResult {
-    List(Result<(Project, Vec<Checkout>)>),
-    Select {
-        ticket: u64,
-        result: Result<Box<Prepared>>,
-    },
+    List(Result<Listing>),
+    OutsideGit,
+    Select(Result<Box<Prepared>>),
+}
+
+pub enum Poll {
+    Idle,
+    Updated,
+    OutsideGit,
+    Prepared(Box<Prepared>),
 }
 
 #[derive(Default)]
 struct Picker {
-    ticket: u64,
+    config_name: Option<String>,
     selected: usize,
     query: String,
     editing: bool,
     details: bool,
     details_offset: u16,
     loading: bool,
+    resolving_launch: bool,
     error: Option<String>,
 }
 
+impl Picker {
+    fn layout(&self, area: Rect) -> PickerLayout {
+        PickerLayout::new(area, self.error.is_some() && !self.details)
+    }
+}
+
 pub struct Worktrees {
+    origin_identity: Option<WorkspaceIdentity>,
     origin: PathBuf,
     origin_launch: PathBuf,
     sdk: Option<PathBuf>,
+    explicit: bool,
     fvm: bool,
     helpers: bool,
     pub project: Option<Project>,
-    pub active_identity: Option<CheckoutIdentity>,
+    pub active_identity: Option<VerifiedCheckout>,
     recent: HashMap<PathBuf, (String, String)>,
     pub rows: Vec<Checkout>,
+    #[cfg(unix)]
+    tokens: HashMap<PathBuf, String>,
     picker: Option<Picker>,
-    job: Option<JoinHandle<JobResult>>,
+    job: Option<(u64, JoinHandle<JobResult>)>,
     ticket: u64,
+}
+
+#[derive(PartialEq, Eq)]
+struct WorkspaceIdentity {
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl WorkspaceIdentity {
+    fn read(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path)?;
+        Ok(Self {
+            created: meta.created().ok(),
+            #[cfg(unix)]
+            device: meta.dev(),
+            #[cfg(unix)]
+            inode: meta.ino(),
+        })
+    }
 }
 
 impl Worktrees {
@@ -71,25 +165,44 @@ impl Worktrees {
         origin: PathBuf,
         origin_launch: PathBuf,
         sdk: Option<PathBuf>,
+        explicit: bool,
         fvm: bool,
         helpers: bool,
     ) -> Self {
         let mut worktrees = Self {
+            origin_identity: WorkspaceIdentity::read(&origin).ok(),
             origin: origin.clone(),
             origin_launch,
             sdk,
+            explicit,
             fvm,
             helpers,
             project: None,
             active_identity: None,
             recent: HashMap::new(),
             rows: vec![],
+            #[cfg(unix)]
+            tokens: HashMap::new(),
             picker: None,
             job: None,
             ticket: 0,
         };
         worktrees.refresh(&origin);
         worktrees
+    }
+
+    pub fn verify_origin(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.origin_identity.is_some()
+                && self.origin_identity == WorkspaceIdentity::read(&self.origin).ok(),
+            "The original workspace moved or was replaced. Stop the old runs before starting from this checkout."
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub fn origin_launch(&self) -> &Path {
+        &self.origin_launch
     }
 
     pub fn origin(&self) -> &Path {
@@ -108,13 +221,29 @@ impl Worktrees {
         self.picker.is_some()
     }
 
+    pub fn is_resolving_launch(&self) -> bool {
+        self.picker
+            .as_ref()
+            .is_some_and(|picker| picker.resolving_launch)
+    }
+
     pub fn open(&mut self, workspace: &Path) {
         if self.project.is_none() {
             return;
         }
+        self.open_picker(workspace, None);
+    }
+
+    pub fn open_for_launch(&mut self, workspace: &Path, config_name: &str) {
+        self.open_picker(workspace, Some(config_name.to_owned()));
+        self.refresh(workspace);
+    }
+
+    fn open_picker(&mut self, workspace: &Path, config_name: Option<String>) {
         self.ticket += 1;
         self.picker = Some(Picker {
-            ticket: self.ticket,
+            resolving_launch: config_name.is_some(),
+            config_name,
             selected: self
                 .rows
                 .iter()
@@ -130,6 +259,7 @@ impl Worktrees {
         }
         let origin = self.origin.clone();
         let launch = self.origin_launch.clone();
+        let explicit = self.explicit;
         let from = if workspace.is_dir() {
             workspace.to_owned()
         } else {
@@ -137,10 +267,42 @@ impl Worktrees {
         };
         let project = self.project.clone();
         self.spawn(move || {
+            if project.is_none() {
+                match has_git_metadata(&origin) {
+                    Ok(true) => {}
+                    Ok(false) => return JobResult::OutsideGit,
+                    Err(error) => return JobResult::List(Err(error)),
+                }
+            }
             JobResult::List((|| {
-                let project = project.map_or_else(|| Project::detect(&origin, &launch), Ok)?;
+                let project = project.map_or_else(
+                    || Project::detect_with_launch(&origin, &launch, explicit),
+                    Ok,
+                )?;
                 let rows = project.checkouts(&from)?;
-                Ok((project, rows))
+                #[cfg(unix)]
+                let (rows, tokens) = {
+                    let mut rows = rows;
+                    let mut tokens = HashMap::new();
+                    for row in rows.iter_mut().filter(|row| row.unavailable.is_none()) {
+                        match token_for(&project, row) {
+                            Ok(token) => {
+                                tokens.insert(row.root.clone(), token);
+                            }
+                            Err(_) => {
+                                row.unavailable =
+                                    Some("The workspace no longer belongs to this checkout");
+                            }
+                        }
+                    }
+                    (rows, tokens)
+                };
+                Ok(Listing {
+                    project,
+                    rows,
+                    #[cfg(unix)]
+                    tokens,
+                })
             })())
         });
     }
@@ -150,7 +312,7 @@ impl Worktrees {
             .name("flimru-worktrees".into())
             .spawn(run)
         {
-            Ok(job) => self.job = Some(job),
+            Ok(job) => self.job = Some((self.ticket, job)),
             Err(error) => self.set_error(format!("Could not start worktree discovery: {error}")),
         }
     }
@@ -162,17 +324,35 @@ impl Worktrees {
     pub fn set_error(&mut self, message: String) {
         if let Some(picker) = &mut self.picker {
             picker.loading = false;
+            picker.resolving_launch = false;
             picker.error = Some(message);
         }
     }
 
-    pub fn poll(&mut self, workspace: &Path) -> (bool, Option<Prepared>) {
-        let Some(job) = self.job.take_if(|job| job.is_finished()) else {
-            return (false, None);
+    pub fn poll(&mut self, workspace: &Path) -> Poll {
+        let Some((ticket, job)) = self.job.take_if(|(_, job)| job.is_finished()) else {
+            return Poll::Idle;
         };
-        match job.join() {
-            Ok(JobResult::List(Ok((project, mut rows)))) => {
-                let selected = self.selected_row().map(|entry| entry.root.clone());
+        let result = job.join();
+        let resolving_launch = self.is_resolving_launch();
+        if resolving_launch && ticket != self.ticket {
+            // A launch must discover destinations after the request, even
+            // when it shared the worker slot with an earlier action.
+            self.refresh(workspace);
+            return Poll::Updated;
+        }
+        match result {
+            Ok(JobResult::List(Ok(Listing {
+                project,
+                mut rows,
+                #[cfg(unix)]
+                tokens,
+            }))) => {
+                let selected = if resolving_launch {
+                    None
+                } else {
+                    self.selected_row().map(|entry| entry.root.clone())
+                };
                 rows.sort_by(|left, right| {
                     (left.workspace != workspace)
                         .cmp(&(right.workspace != workspace))
@@ -183,6 +363,10 @@ impl Worktrees {
                     .retain(|workspace, _| rows.iter().any(|row| &row.workspace == workspace));
                 self.rows = rows;
                 self.project = Some(project);
+                #[cfg(unix)]
+                {
+                    self.tokens = tokens;
+                }
                 let index = selected
                     .and_then(|root| self.visible().iter().position(|row| row.root == root))
                     .unwrap_or(0);
@@ -190,23 +374,34 @@ impl Worktrees {
                     picker.selected = index;
                     picker.error = None;
                 }
+                if resolving_launch {
+                    if let [checkout] = self.rows.as_slice()
+                        && checkout.workspace == workspace
+                        && checkout.unavailable.is_none()
+                    {
+                        self.choose(workspace);
+                    } else if self.checkout(workspace).is_none() {
+                        self.set_error(
+                            "The current checkout was not listed. Refresh worktrees.".into(),
+                        );
+                    } else if let Some(picker) = &mut self.picker {
+                        picker.resolving_launch = false;
+                    }
+                }
             }
             Ok(JobResult::List(Err(error))) => self.set_error(format!("{error:#}")),
-            Ok(JobResult::Select { ticket, result }) => {
-                if self
-                    .picker
-                    .as_ref()
-                    .is_some_and(|picker| picker.ticket == ticket)
-                {
+            Ok(JobResult::OutsideGit) => return Poll::OutsideGit,
+            Ok(JobResult::Select(result)) => {
+                if self.is_open() && ticket == self.ticket {
                     match result {
-                        Ok(prepared) => return (true, Some(*prepared)),
+                        Ok(prepared) => return Poll::Prepared(prepared),
                         Err(error) => self.set_error(format!("{error:#}")),
                     }
                 }
             }
             Err(_) => self.set_error("Worktree discovery did not finish. Try Refresh.".into()),
         }
-        (true, None)
+        Poll::Updated
     }
 
     pub fn close(&mut self) {
@@ -247,7 +442,8 @@ impl Worktrees {
             picker.details = true;
             return;
         }
-        if checkout.workspace == workspace
+        if picker.config_name.is_none()
+            && checkout.workspace == workspace
             && (workspace == self.origin
                 || self
                     .active_identity
@@ -262,25 +458,42 @@ impl Worktrees {
         };
         picker.loading = true;
         picker.error = None;
-        let ticket = picker.ticket;
         let sdk = self.sdk.clone();
+        let explicit = self.explicit;
         let fvm = self.fvm;
         let helpers = self.helpers;
-        self.spawn(move || JobResult::Select {
-            ticket,
-            result: (|| {
+        #[cfg(unix)]
+        let token = self.tokens.get(&checkout.root).cloned();
+        self.spawn(move || {
+            JobResult::Select((|| {
+                // Sample before Git validation while preserving the original
+                // membership and branch errors when both checks fail.
+                #[cfg(unix)]
+                let observed = token_for(&project, &checkout);
                 let identity = project.validate(&checkout)?;
-                let launch = load_bounded(&checkout.launch, &checkout.workspace)
+                #[cfg(unix)]
+                let identity = {
+                    let token =
+                        token.context("No identity for this checkout. Refresh worktrees.")?;
+                    verify_listed_token(&token, observed)?;
+                    VerifiedCheckout::from_listing(identity, &project, &checkout, token)
+                };
+                let launch = project::load(&checkout.launch, &checkout.workspace, explicit)
                     .with_context(|| format!("Check {}", checkout.launch.display()))?;
+                if checkout.root != project.origin {
+                    checkout.validate_paths(project::is_builtin(&launch))?;
+                }
                 let tool = FlutterTool::resolve(&checkout.workspace, sdk.as_deref(), fvm)?;
                 let ownit = helpers && has_ownit_helpers(&checkout.workspace);
+                identity.verify(&checkout.root)?;
                 Ok(Box::new(Prepared {
+                    checkout,
                     launch,
                     tool,
                     ownit,
                     identity,
                 }))
-            })(),
+            })())
         });
     }
 
@@ -305,12 +518,12 @@ impl Worktrees {
             .filter(|picker| picker.details)
             .and_then(|picker| visible.get(picker.selected).map(|row| (picker, *row)))
             .map_or(0, |(picker, row)| {
-                details_max_scroll(picker, row, PickerLayout::new(area).rows)
+                details_max_scroll(picker, row, picker.layout(area).rows)
             });
         let Some(picker) = &mut self.picker else {
             return;
         };
-        if picker.loading {
+        if picker.resolving_launch || picker.loading {
             if key.code == KeyCode::Esc {
                 self.close();
             }
@@ -378,12 +591,15 @@ impl Worktrees {
         if area.width < 34 || area.height < 12 {
             return;
         }
-        let layout = PickerLayout::new(area);
         let position = Position::new(event.column, event.row);
         let count = self.visible().len();
         let Some(picker) = &mut self.picker else {
             return;
         };
+        if picker.resolving_launch {
+            return;
+        }
+        let layout = picker.layout(area);
         if !layout.modal.contains(position) {
             return;
         }
@@ -427,10 +643,27 @@ impl Worktrees {
     }
 
     pub fn draw(&self, frame: &mut Frame, workspace: &Path, runs: &[crate::runs::Run]) {
-        let Some(picker) = &self.picker else { return };
-        let layout = PickerLayout::new(frame.area());
+        let Some(picker) = self
+            .picker
+            .as_ref()
+            .filter(|picker| !picker.resolving_launch)
+        else {
+            return;
+        };
+        let layout = picker.layout(frame.area());
         frame.render_widget(Clear, layout.modal);
-        frame.render_widget(panel(" Worktrees ".into()), layout.modal);
+        let title = match &picker.config_name {
+            Some(config_name) => {
+                let full = format!(" Run in worktree · {} ", display_text(config_name));
+                if Span::raw(&full).width() <= usize::from(layout.modal.width.saturating_sub(2)) {
+                    full
+                } else {
+                    " Run in worktree ".into()
+                }
+            }
+            None => " Worktrees ".into(),
+        };
+        frame.render_widget(panel(title), layout.modal);
 
         let selected = self.selected_row();
         if picker.details {
@@ -445,6 +678,8 @@ impl Worktrees {
         } else if picker.loading {
             let name = selected.map_or_else(|| "worktree".into(), |row| display_text(&row.name));
             frame.render_widget(Paragraph::new(format!("Loading {name}…")), layout.rows);
+        } else if self.job.is_some() && self.rows.is_empty() {
+            frame.render_widget(Paragraph::new("Finding worktrees…"), layout.rows);
         } else {
             draw_button(
                 frame,
@@ -527,7 +762,9 @@ impl Worktrees {
             }
             if let Some(error) = &picker.error {
                 frame.render_widget(
-                    Paragraph::new(display_text(error)).style(Style::default().fg(MUTED)),
+                    Paragraph::new(display_text(error))
+                        .wrap(Wrap { trim: true })
+                        .style(Style::default().fg(MUTED)),
                     layout.notice,
                 );
             } else if self.job.is_some() {
@@ -536,8 +773,13 @@ impl Worktrees {
                     layout.notice,
                 );
             }
-            if selected.is_some_and(|row| row.unavailable.is_none()) {
-                draw_button(frame, layout.use_worktree, "[Use worktree]", true);
+            if self.job.is_none() && selected.is_some_and(|row| row.unavailable.is_none()) {
+                let label = if picker.config_name.is_some() {
+                    "[Run]"
+                } else {
+                    "[Use worktree]"
+                };
+                draw_button(frame, layout.use_worktree, label, true);
             }
             draw_button(frame, layout.details, "[Details i]", false);
         }
@@ -557,9 +799,20 @@ impl Worktrees {
     }
 }
 
+fn has_git_metadata(workspace: &Path) -> Result<bool> {
+    for ancestor in workspace.ancestors() {
+        match fs::symlink_metadata(ancestor.join(".git")) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("Could not check for Git metadata"),
+        }
+    }
+    Ok(false)
+}
+
 impl Drop for Worktrees {
     fn drop(&mut self) {
-        if let Some(job) = self.job.take() {
+        if let Some((_, job)) = self.job.take() {
             let _ = job.join();
         }
     }
@@ -578,7 +831,7 @@ struct PickerLayout {
 }
 
 impl PickerLayout {
-    fn new(area: Rect) -> Self {
+    fn new(area: Rect, showing_error: bool) -> Self {
         let width = area.width.min(72);
         let height = area.height.min(18);
         let modal = Rect::new(
@@ -597,6 +850,7 @@ impl PickerLayout {
             )
         };
         let footer = inner.height.saturating_sub(1);
+        let notice = footer.saturating_sub(if showing_error { 3 } else { 1 });
         Self {
             modal,
             filter: line(0, 0, 10),
@@ -606,9 +860,9 @@ impl PickerLayout {
                 inner.x,
                 inner.y.saturating_add(2),
                 inner.width,
-                inner.height.saturating_sub(4),
+                notice.saturating_sub(2),
             ),
-            notice: line(footer.saturating_sub(1), 0, inner.width),
+            notice: Rect::new(inner.x, inner.y + notice, inner.width, footer - notice),
             use_worktree: line(footer, 0, 14),
             details: line(footer, 15, 11),
             cancel: line(
@@ -639,14 +893,15 @@ fn details_lines(picker: &Picker, row: &Checkout, width: u16) -> Vec<Line<'stati
     if width == 0 {
         return lines;
     }
+    let hint = if picker.config_name.is_some() {
+        "Run the chosen configuration in this worktree."
+    } else {
+        "Use this worktree to load its launch configurations."
+    };
     for value in [
         row.name.as_str(),
         row.root.to_string_lossy().as_ref(),
-        picker
-            .error
-            .as_deref()
-            .or(row.unavailable)
-            .unwrap_or("Use this worktree to load its launch configurations."),
+        picker.error.as_deref().or(row.unavailable).unwrap_or(hint),
     ] {
         let display = display_text(value);
         let mut line = String::new();
@@ -688,13 +943,51 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
+    fn worktree_launch_rechecks_earlier_discovery_and_surfaces_errors() {
+        use std::time::{Duration, Instant};
+
+        let folder = tempfile::tempdir().unwrap();
+        let workspace = folder.path().canonicalize().unwrap();
+        let mut worktrees = Worktrees::new(
+            workspace.clone(),
+            workspace.join(".vscode/launch.json"),
+            None,
+            false,
+            false,
+            false,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !worktrees.job.as_ref().unwrap().1.is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        fs::write(workspace.join(".git"), "gitdir: missing\n").unwrap();
+        worktrees.open_for_launch(&workspace, "Demo");
+        while worktrees.is_resolving_launch() {
+            assert!(!matches!(worktrees.poll(&workspace), Poll::OutsideGit));
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(worktrees.is_open());
+        assert!(
+            worktrees
+                .picker
+                .as_ref()
+                .and_then(|picker| picker.error.as_ref())
+                .is_some_and(|error| error.contains("Git rev-parse --show-toplevel failed"))
+        );
+    }
+
+    #[test]
     fn compact_picker_can_open_blocked_details_restore_focus_and_cancel() {
         let area = Rect::new(0, 0, 34, 12);
-        let layout = PickerLayout::new(area);
+        let layout = PickerLayout::new(area, false);
         let mut picker = Worktrees {
+            origin_identity: None,
             origin: "/app".into(),
             origin_launch: "/app/.vscode/launch.json".into(),
             sdk: None,
+            explicit: false,
             fvm: false,
             helpers: true,
             project: None,
@@ -707,6 +1000,8 @@ mod tests {
                 name: "feature/日本語".into(),
                 unavailable: Some("No launch file"),
             }],
+            #[cfg(unix)]
+            tokens: HashMap::new(),
             picker: Some(Picker::default()),
             job: None,
             ticket: 0,

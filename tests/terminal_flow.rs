@@ -46,6 +46,20 @@ impl Terminal {
         refresh_interval: u64,
         launch: Option<&Path>,
     ) -> Self {
+        Self::open(project, Some(state), multi, refresh_interval, launch)
+    }
+
+    fn plain(project: &Path) -> Self {
+        Self::open(project, None, false, 10, None)
+    }
+
+    fn open(
+        project: &Path,
+        state: Option<&Path>,
+        multi: bool,
+        refresh_interval: u64,
+        launch: Option<&Path>,
+    ) -> Self {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 32,
@@ -65,21 +79,25 @@ impl Terminal {
             assert_ne!(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK), -1);
         }
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_flimru"));
-        command.arg(project);
-        command.args([
-            "--flutter",
-            project.join("fake-flutter").to_str().unwrap(),
-            "--state",
-            state.to_str().unwrap(),
-            "--refresh-interval",
-            &refresh_interval.to_string(),
-        ]);
-        if multi {
-            command.arg("--multi");
-        }
-        if let Some(launch) = launch {
-            command.arg("--launch");
-            command.arg(launch);
+        if let Some(state) = state {
+            command.arg(project);
+            command.args([
+                "--flutter",
+                project.join("fake-flutter").to_str().unwrap(),
+                "--state",
+                state.to_str().unwrap(),
+                "--refresh-interval",
+                &refresh_interval.to_string(),
+            ]);
+            if multi {
+                command.arg("--multi");
+            }
+            if let Some(launch) = launch {
+                command.arg("--launch");
+                command.arg(launch);
+            }
+        } else {
+            command.cwd(project);
         }
         command.env("TERM", "xterm-256color");
         // Reproduce launchers/shells which suppress color. Always-enabled colors must
@@ -138,7 +156,8 @@ impl Terminal {
             );
             assert!(
                 self.child.try_wait().unwrap().is_none(),
-                "Launcher exited early"
+                "Launcher exited early. Screen:\n{}",
+                self.screen.screen().contents()
             );
             thread::sleep(Duration::from_millis(15));
         }
@@ -276,7 +295,11 @@ impl Terminal {
             "Actions"
         });
         self.until("Actions ·");
-        for _ in 0..20 {
+        // The title can arrive before the list in a separate PTY read.
+        // Wait for the footer and track only the menu's selection marker.
+        // The navigation breadcrumb behind the menu also contains '›'.
+        self.until("↑↓ / wheel");
+        for _ in 0..64 {
             self.read();
             let (_, cols) = self.screen.screen().size();
             let menu_top = self
@@ -314,28 +337,28 @@ impl Terminal {
             // Acknowledge each wheel response before issuing another one. This
             // models a user clicking the row they actually see, not queuing a
             // click against an older frame while more wheel events are pending.
-            let selected = self
-                .screen
-                .screen()
-                .rows(0, cols)
-                .find(|text| text.contains('›'))
-                .unwrap();
+            let selection = |tui: &Self| {
+                tui.screen
+                    .screen()
+                    .rows(0, cols)
+                    .skip(menu_top + 1)
+                    .take_while(|text| {
+                        !text.contains("↑↓ / wheel") && !text.contains("· input requests")
+                    })
+                    .find(|text| text.contains("│› "))
+            };
+            let selected = selection(self).unwrap();
             self.mouse(65, 10, 5);
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
                 self.read();
-                if self
-                    .screen
-                    .screen()
-                    .rows(0, cols)
-                    .find(|text| text.contains('›'))
-                    .is_some_and(|text| text != selected)
-                {
+                if selection(self).is_some_and(|text| text != selected) {
                     break;
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "Menu wheel did not update selection"
+                    "Menu wheel did not update selection while finding {label:?}:\n{}",
+                    self.screen.screen().contents()
                 );
                 thread::sleep(Duration::from_millis(15));
             }
@@ -358,6 +381,7 @@ impl Terminal {
 
     fn wait_for_exit(&mut self, deadline: Instant) {
         loop {
+            self.read();
             if let Some(status) = self.child.try_wait().unwrap() {
                 assert!(status.success(), "{status}");
                 return;
@@ -1111,6 +1135,12 @@ fn sessions_can_be_added_and_replaced_without_interrupting_existing_consoles() {
         if hang_up {
             tui.hang_up();
             tui.wait_for_exit(Instant::now() + Duration::from_secs(2));
+            for pid in [alpha, beta, alternate] {
+                alive(pid);
+            }
+            let mut attached = Terminal::start(project.path(), &state);
+            attached.until("READY:alpha");
+            attached.quit();
         } else {
             tui.quit();
         }
@@ -1344,7 +1374,7 @@ fn ended_session_tabs_close_with_mouse_and_control_w_without_stopping_other_runs
 }
 
 #[test]
-fn multi_device_quit_and_terminal_loss_reap_every_instance() {
+fn multi_device_terminal_loss_keeps_runs_and_confirmed_quit_reaps_every_instance() {
     for hang_up in [false, true] {
         let project = multi_project();
         let state = project.path().join("state.json");
@@ -1363,6 +1393,11 @@ fn multi_device_quit_and_terminal_loss_reap_every_instance() {
         if hang_up {
             tui.hang_up();
             tui.wait_for_exit(Instant::now() + Duration::from_secs(2));
+            let mut attached = Terminal::start(project.path(), &state);
+            attached.until("READY:beta");
+            attached.send(b"\x02h");
+            attached.until("shortcut:alpha:h");
+            attached.quit();
         } else {
             tui.send(&[0x11]);
             tui.until("All active Flutter sessions");
@@ -1410,9 +1445,9 @@ fn colors_survive_pty_scrollback_and_saved_logs_despite_inherited_no_color() {
     tui.until("history-line:099");
     tui.send(b"q");
     tui.until("ended (");
-    tui.click_text("1○ Demo debug");
+    tui.click_text("1○");
     tui.until("Last console ·");
-    tui.click_text("1○ Demo debug"); // Clicking the selected saved tab keeps it open.
+    tui.click_text("1○"); // Clicking the selected saved tab keeps it open.
     tui.until("Last console ·");
     tui.menu_click("Oldest output");
     tui.until_color("TRUE COLOR", vt100::Color::Rgb(12, 200, 99));
@@ -1604,7 +1639,7 @@ fn mouse_controls_scrollbar_and_quit_confirmation_in_real_tui() {
 }
 
 #[test]
-fn closing_terminal_exits_picker_and_active_run_without_orphans() {
+fn closing_terminal_exits_picker_and_preserves_a_controllable_run() {
     for active in [false, true] {
         let project = project();
         let state = project.path().join("state.json");
@@ -1632,12 +1667,21 @@ fn closing_terminal_exits_picker_and_active_run_without_orphans() {
         tui.hang_up();
         tui.wait_for_exit(Instant::now() + Duration::from_secs(2));
         if let Some(pid) = child_pid {
+            let mut attached = Terminal::start(project.path(), &state);
+            attached.until_color("SESSION READY", vt100::Color::Idx(2));
+            attached.send(b"r");
+            attached.until("shortcut:r");
+            assert_eq!(
+                std::fs::read_to_string(project.path().join("child.pid")).unwrap(),
+                pid.to_string()
+            );
+            attached.quit();
             assert_eq!(
                 // SAFETY: signal 0 only checks this recorded child id; kill
                 // accesses no Rust memory and sends no signal to the process.
                 unsafe { libc::kill(pid, 0) },
                 -1,
-                "Session child was not reaped after terminal closed"
+                "Session child was not reaped after confirmed quit"
             );
             assert_eq!(
                 std::io::Error::last_os_error().raw_os_error(),
@@ -1804,7 +1848,7 @@ fn mouse_drag_copies_live_and_saved_console_text_without_forwarding_events() {
             assert!(!log.contains("key:\x1b"));
             tui.send(b"q");
             tui.until("ended (");
-            tui.click_text("1○ Demo debug");
+            tui.click_text("1○");
             tui.until("Last console ·");
         }
     }
@@ -1863,7 +1907,7 @@ fn dragging_at_console_edges_scrolls_and_copies_across_viewports() {
             tui.until("r reload · R restart · Esc stop");
             tui.send(b"q");
             tui.until("ended (");
-            tui.click_text("1○ Demo debug");
+            tui.click_text("1○");
             tui.until("Last console ·");
         }
     }
@@ -2277,3 +2321,12 @@ mod productivity_workflow_pty;
 
 #[path = "support/shared_sessions_pty.rs"]
 mod shared_sessions_pty;
+
+#[path = "support/custom_run_pty.rs"]
+mod custom_run_pty;
+
+#[path = "support/worktree_agents_pty.rs"]
+mod worktree_agents_pty;
+
+#[path = "support/platform_devices_pty.rs"]
+mod platform_devices_pty;

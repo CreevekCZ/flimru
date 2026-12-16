@@ -7,6 +7,7 @@ fn target(id: &str, platform: &str) -> Device {
         name: format!("Target {id}"),
         platform: platform.into(),
         available: true,
+        modes: Default::default(),
         favorite: false,
     }
 }

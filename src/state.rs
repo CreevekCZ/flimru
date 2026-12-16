@@ -1,8 +1,8 @@
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -33,25 +33,95 @@ pub fn default_path() -> Result<PathBuf> {
 }
 
 pub fn load(path: &Path) -> Result<State> {
-    let contents = match fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A FIFO supplied as --state must not stall the owner handshake.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound && path.symlink_metadata().is_err() =>
+        {
+            return Ok(State::default());
+        }
         Err(error) => {
             return Err(error)
                 .with_context(|| format!("failed to read state file {}", path.display()));
         }
     };
-    serde_json::from_str(&contents)
+    ensure!(
+        file.metadata()?.is_file(),
+        "Expected a regular state file at {}",
+        path.display()
+    );
+    let mut contents = Vec::new();
+    file.take(MAX_STATE_BYTES + 1)
+        .read_to_end(&mut contents)
+        .with_context(|| format!("failed to read state file {}", path.display()))?;
+    ensure!(
+        contents.len() as u64 <= MAX_STATE_BYTES,
+        "State file exceeds 4 MiB"
+    );
+    serde_json::from_slice(&contents)
         .with_context(|| format!("failed to parse state file {}", path.display()))
 }
 
-pub fn save(path: &Path, state: &State) -> Result<()> {
+const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn state_parent(path: &Path) -> Result<&Path> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .with_context(|| format!("failed to create state directory {}", parent.display()))?;
+    Ok(parent)
+}
+
+/// Other workspaces may share these favorites for hours. Merge only the
+/// requested change into the latest state under a stable directory lock.
+/// The state file itself is atomically replaced and cannot serve as a lock.
+pub fn update(path: &Path, edit: impl FnOnce(&mut State)) -> Result<State> {
+    let target;
+    let path = if path.is_symlink() {
+        target = path
+            .canonicalize()
+            .context("Could not resolve the state file link")?;
+        target.as_path()
+    } else {
+        path
+    };
+    #[cfg(unix)]
+    let _guard = {
+        use std::{
+            fs::TryLockError,
+            time::{Duration, Instant},
+        };
+        let directory = fs::File::open(state_parent(path)?)?;
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            match directory.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(error).context("Could not lock the state directory"),
+            }
+        }
+        directory
+    };
+    let mut current = load(path)?;
+    edit(&mut current);
+    save(path, &current)?;
+    Ok(current)
+}
+
+pub fn save(path: &Path, state: &State) -> Result<()> {
+    let parent = state_parent(path)?;
 
     let mut temporary = NamedTempFile::new_in(parent).with_context(|| {
         format!(
@@ -64,6 +134,10 @@ pub fn save(path: &Path, state: &State) -> Result<()> {
         .write_all(b"\n")
         .context("failed to finish serializing state")?;
     temporary.flush().context("failed to flush state file")?;
+    ensure!(
+        temporary.as_file().metadata()?.len() <= MAX_STATE_BYTES,
+        "State file exceeds 4 MiB"
+    );
     temporary
         .as_file()
         .sync_all()
@@ -155,6 +229,29 @@ mod tests {
 
         assert!(error.to_string().contains("failed to parse state file"));
         assert_eq!(fs::read(&path).unwrap(), corrupt);
+        assert!(update(&path, |state| state.last_config = Some("Debug".into())).is_err());
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_workspace_changes_merge_and_preserve_links() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let link = directory.path().join("state-link");
+        save(&path, &State::default()).unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| update(&path, |s| s.favorites.push(device("phone"))).unwrap());
+            scope.spawn(|| update(&link, |s| s.last_config = Some("Debug".into())).unwrap());
+        });
+        assert!(link.is_symlink());
+        let state = load(&path).unwrap();
+        assert_eq!(state.last_config.as_deref(), Some("Debug"));
+        assert!(state.is_favorite("phone"));
+        fs::remove_file(&path).unwrap();
+        assert!(update(&link, |_| {}).is_err());
+        assert!(link.is_symlink());
     }
 
     #[test]

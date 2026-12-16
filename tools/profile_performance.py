@@ -18,6 +18,7 @@ import pty
 import select
 import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import termios
@@ -46,6 +47,9 @@ class ProcessUsage:
         values = struct.unpack_from("8Q", buffer.raw, 16)
         return (values[0] + values[1], values[2], values[3], values[6], values[7])
 
+    def total(self, pids):
+        return tuple(map(sum, zip(*(self.read(pid) for pid in pids))))
+
 
 def fixture(project, mode):
     (project / ".vscode").mkdir()
@@ -57,6 +61,7 @@ def fixture(project, mode):
     script = project / "flutter"
     setup = """#!/bin/bash
 if [ "$1" = devices ]; then
+echo "$PPID" > owner.pid
 cat <<'EOF'
 """ + json.dumps(devices) + "\nEOF\nexit 0\nfi\nstty raw -echo\n"
     history = """for ((i=0;i<12000;i++)); do
@@ -148,14 +153,17 @@ def run(binary, count, mode="idle", seconds=8):
                 if b"READY" not in output:
                     raise RuntimeError("Simulated session did not become ready")
                 drain(0.5)
-            start = usage.read(pid)
+            # Include both halves of Flimru, excluding the simulated SDK.
+            # A pre-detach build runs both roles in a single process.
+            pids = {pid, int((project / "owner.pid").read_text())}
+            start = usage.total(pids)
             started = time.monotonic()
             output.clear()
             drain(seconds)
             if terminal_closed:
                 raise RuntimeError("Launcher exited during measurement")
             wall = time.monotonic() - started
-            end = usage.read(pid)
+            end = usage.total(pids)
             result = dict(
                 binary=Path(binary).name, sessions=count, mode=mode,
                 cpu_percent=round((end[0] - start[0]) * usage.nanoseconds_per_tick
@@ -184,7 +192,8 @@ def run(binary, count, mode="idle", seconds=8):
                     if done:
                         break
                     if time.monotonic() > deadline:
-                        # Hang up the PTY so Flimru can reap its own sessions.
+                        # Closing this PTY detaches the viewer. The owner
+                        # still needs explicit stops below.
                         os.close(fd)
                         fd = None
                         time.sleep(0.5)
@@ -197,6 +206,33 @@ def run(binary, count, mode="idle", seconds=8):
             finally:
                 if fd is not None:
                     os.close(fd)
+                owner_file = project / "owner.pid"
+                if owner_file.exists():
+                    owner = int(owner_file.read_text())
+                    if owner != pid:
+                        finish_owner(binary, project, owner)
+
+
+def finish_owner(binary, project, owner):
+    """Wait for confirmed quit, or stop only this fixture's detached runs."""
+    deadline = time.monotonic() + 30
+    requested = False
+    while True:
+        try:
+            os.kill(owner, 0)
+        except ProcessLookupError:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Simulated workspace owner did not exit")
+        if not requested:
+            command = [str(binary), "session", "--project", str(project)]
+            listing = subprocess.check_output(command + ["list"], timeout=10)
+            for session in json.loads(listing)["sessions"]:
+                if session["state"] == "running":
+                    subprocess.run(command + ["stop", session["id"]], check=True,
+                                   stdout=subprocess.DEVNULL, timeout=10)
+            requested = True
+        time.sleep(0.1)
 
 
 if __name__ == "__main__":

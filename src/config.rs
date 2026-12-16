@@ -59,8 +59,16 @@ impl Diagnostic {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchSource {
+    File,
+    Builtin,
+    Custom,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchFile {
+    pub source: LaunchSource,
     pub path: PathBuf,
     pub workspace: PathBuf,
     pub configurations: Vec<LaunchConfig>,
@@ -103,6 +111,7 @@ impl LaunchFile {
             .context("launch.json must contain a configurations array")?;
         let workspace = absolute_path(workspace)?;
         let mut file = Self {
+            source: LaunchSource::File,
             path: absolute_path(path)?,
             workspace,
             configurations: Vec::new(),
@@ -154,6 +163,23 @@ impl LaunchFile {
 }
 
 impl LaunchConfig {
+    /// Flutter consumes both arrays as one argument stream. A literal `--`
+    /// terminates option parsing even if it occurs in the first array.
+    pub fn options(&self) -> impl Iterator<Item = &String> {
+        self.tool_args
+            .iter()
+            .chain(&self.args)
+            .take_while(|arg| arg.as_str() != "--")
+    }
+
+    /// Effective mode for a valid launch, including legacy argument flags.
+    pub fn mode(&self) -> &str {
+        self.flutter_mode
+            .as_deref()
+            .or_else(|| self.options().find_map(|arg| mode_argument(arg)))
+            .unwrap_or("debug")
+    }
+
     pub fn is_test(&self) -> bool {
         self.program_path().is_some_and(|program| {
             program == Path::new("test")
@@ -185,8 +211,8 @@ impl LaunchConfig {
             !selected_device.trim().is_empty() && !selected_device.contains('\0'),
             "A valid device must be selected"
         );
-        let mut forwarded = strip_device_arguments(&self.tool_args)?;
-        forwarded.extend(strip_device_arguments(&self.args)?);
+        let flags: Vec<_> = self.options().collect();
+        let forwarded = strip_device_arguments(&flags)?;
 
         let mut modes = BTreeSet::new();
         for arg in &forwarded {
@@ -228,6 +254,13 @@ impl LaunchConfig {
             }
         }
         result.extend(forwarded);
+        result.extend(
+            self.tool_args
+                .iter()
+                .chain(&self.args)
+                .skip(flags.len())
+                .cloned(),
+        );
         Ok(result)
     }
 
@@ -471,11 +504,11 @@ fn expand_variables(text: &str, workspace: &Path) -> Result<String> {
     Ok(result)
 }
 
-fn strip_device_arguments(arguments: &[String]) -> Result<Vec<String>> {
+fn strip_device_arguments(arguments: &[&String]) -> Result<Vec<String>> {
     let mut result = Vec::new();
     let mut index = 0;
     while index < arguments.len() {
-        let arg = &arguments[index];
+        let arg = arguments[index];
         if matches!(arg.as_str(), "-d" | "--device-id") {
             let device = arguments
                 .get(index + 1)
@@ -488,6 +521,7 @@ fn strip_device_arguments(arguments: &[String]) -> Result<Vec<String>> {
         } else if let Some(device) = arg
             .strip_prefix("--device-id=")
             .or_else(|| arg.strip_prefix("-d="))
+            .or_else(|| arg.strip_prefix("-d"))
         {
             ensure!(!device.is_empty(), "--device-id requires a device ID");
             index += 1;
@@ -567,6 +601,31 @@ mod tests {
     }
 
     #[test]
+    fn app_arguments_after_the_separator_are_preserved_verbatim() {
+        for fields in [
+            r#""name":"test","flutterMode":"profile","toolArgs":["-d","old","--","--profile"],"args":["--release","-d","other"]"#,
+            r#""name":"test","flutterMode":"profile","toolArgs":["-d","old"],"args":["--","--profile","--release","-d","other"]"#,
+        ] {
+            let config = configuration(fields);
+            assert_eq!(config.mode(), "profile");
+            assert_eq!(
+                config.flutter_args("phone").unwrap(),
+                [
+                    "run",
+                    "--device-id",
+                    "phone",
+                    "--profile",
+                    "--",
+                    "--profile",
+                    "--release",
+                    "-d",
+                    "other"
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn argv_boundaries_are_preserved() {
         let config = configuration(
             r#""name":"dev", "args":["--flavor","dev name","--dart-define=VALUE=a b;$(danger)"], "toolArgs":["--verbose"]"#,
@@ -626,7 +685,7 @@ mod tests {
     #[test]
     fn selected_device_replaces_all_configured_device_flags() {
         let config = configuration(
-            r#""name":"device", "deviceId":"macos", "toolArgs":["-d","old","--device-id=other"], "args":["--device-id","third","-d=fourth","--verbose"]"#,
+            r#""name":"device", "deviceId":"macos", "toolArgs":["-d","old","--device-id=other"], "args":["--device-id","third","-d=fourth","-dfifth","--verbose"]"#,
         );
         assert_eq!(config.device_id.as_deref(), Some("macos"));
         assert_eq!(

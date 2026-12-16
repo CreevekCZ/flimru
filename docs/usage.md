@@ -1,9 +1,9 @@
 # Usage guide
 
 `flimru` is a small terminal launcher for Flutter projects. It reads
-VS Code style `.vscode/launch.json` files, discovers devices in the background,
-and starts Flutter in an interactive Ratatui console. It targets macOS and
-Linux. Windows support is currently unqualified.
+VS Code style `.vscode/launch.json` files, discovers devices without requiring
+an open TUI, and starts Flutter in an interactive Ratatui console. It targets
+macOS and Linux. Windows support is currently unqualified.
 
 Flimru was previously named `flutter-run-tui`. Favorites and last selections
 keep their original configuration location, so the rename preserves them.
@@ -14,8 +14,8 @@ See [Install in the README](../README.md#install).
 
 ## Run Flutter
 
-Install Flutter and the tooling for your target device. If your Flutter
-checkout needs a `.vscode/launch.json`, start with this file:
+Install Flutter and the tooling for your target device. For best results, use
+`.vscode/launch.json` even for simple apps. A minimal file looks like this.
 
 ```json
 {
@@ -33,16 +33,63 @@ flimru --check
 flimru
 ```
 
-From elsewhere, use `flimru /path/to/flutter/project`. `--check` validates launch
-configuration and Flutter SDK
-resolution without starting Flutter or entering the TUI. Use `--flutter
-/path/to/flutter` to select an executable explicitly, or `--fvm` to force the
-FVM wrapper. A project with `.fvmrc` or `.fvm/fvm_config.json` uses its FVM SDK
+Run from the project or a subdirectory. Flimru finds the closest launch file
+or Flutter project within the checkout. From elsewhere, use
+`flimru /path/to/flutter/project`. The `--check` option reports the project,
+SDK, launch configurations and diagnostics without scanning devices or starting
+Flutter. Use `--flutter
+/path/to/flutter` to select an executable explicitly, or `--fvm` to use FVM even without
+a version file. Flimru prefers the linked SDK under `.fvm/flutter_sdk` and
+otherwise runs `fvm flutter`. A project with `.fvmrc` or `.fvm/fvm_config.json` uses its FVM SDK
 automatically. `--state /path/to/state.json` overrides the favorites file, and
 `--refresh-interval 10` changes the background device refresh interval (in
 seconds, minimum 2). `--launch path/to/launch.json` selects a launch file
 explicitly; relative paths are resolved from the project. `--no-project-helpers`
 disables project-specific OWNIT helpers.
+
+If `.vscode/launch.json` is missing, Flimru looks for the Flutter SDK dependency
+in `pubspec.yaml` and an app entry point at `lib/main.dart`. It offers Debug
+(first and default), Profile, and Release in memory. The picker shows which
+modes are unavailable on the selected devices. Discovery never creates a launch
+file or guesses a flavor. Malformed or unreadable launch files report errors.
+An explicit `--launch` path must exist.
+
+A Flutter project without `lib/main.dart` can still use **Custom run**.
+On the configuration screen, press **o** to set an entry point, mode and
+optional flavor for this run. Use **Tab**
+to move between fields, **Ctrl+U** to clear text and **←/→** to change mode.
+Press **Enter** to run. If several worktrees exist, choose one. Flimru
+validates the project-relative Dart file again in the selected checkout.
+
+```sh
+flimru session start --device DEVICE_ID --entry lib/main_dev.dart --mode debug --flavor dev
+```
+
+MCP exposes the same `entry`, `mode` and `flavor` fields. Defaults are
+`lib/main.dart` and `debug`. These fields cannot be combined with `config`
+or `config_index`.
+
+### Which devices appear
+
+The device picker hides targets on platforms missing from the selected Flutter
+project. A web-only app shows discovered browsers and any configured web
+targets. Saved phones stay in your favorites and appear again in projects that
+support them. Press **u** on the device screen or choose **Actions → Show
+incompatible devices** to see hidden rows and their platforms. These rows are
+for inspection only. Press **u** again to hide them.
+
+Flimru checks the platform directories for Android, iOS, macOS and Linux,
+`web/index.html` for web and `windows/CMakeLists.txt` for Windows. Flutter
+modules support iOS and Android. If Flimru cannot identify a project layout
+or a custom target's platform, it keeps the target visible. Platform support
+doesn't guarantee that a disconnected favorite, SDK or build is ready.
+
+When launch configurations use different app directories, the picker includes
+devices for any of those apps. Each launch checks its own working directory
+in the chosen checkout. Device-free tests remain available through **Flutter
+tests (no device)**. Press **r** to refresh the picker after adding a platform.
+
+### Choose a device and configuration
 
 On the device screen, `↑`/`↓` or `j`/`k` selects a device and `Enter` opens its
 compatible configurations. Press `f` to toggle a favorite; favorites are
@@ -59,9 +106,11 @@ If the selected configuration is removed or cannot be identified unambiguously,
 select a configuration again before running. Existing sessions keep their
 launch-time settings.
 
-The configuration picker shows runnable entries by default. Press `u` to show
-or hide unavailable entries, and `i` to explain the selected entry; Enter on an
-unavailable entry also opens its explanation. Unavailable entries cannot run.
+For a project launch file, the picker shows runnable entries by default. Press `u` to show
+or hide unavailable entries. Press `i` or Enter to see why a selected entry is
+unavailable. On a ready entry, Enter starts the run directly in a sole
+checkout or outside Git. When there are several worktrees, Enter opens the
+worktree picker.
 Press `d` on the device screen for **Configuration diagnostics**, even when no
 device is selected; some compatibility reasons need a target selection.
 `Esc` goes back or requests exit from the device screen. `Ctrl+q` and the Quit
@@ -90,9 +139,14 @@ OSC52; terminal support and clipboard permission are required, so the status say
 “Copy requested” rather than claiming the terminal accepted it. Use `--no-mouse`
 to keep your terminal's own selection behavior instead; many terminals also allow
 native selection while holding Shift.
-If the terminal disappears, the launcher automatically stops its owned run
-and discovery processes. Mouse hovering does not trigger continuous redraws;
-updates are limited to 30 frames per second and idle redraws to once per second.
+
+On macOS and Linux, **Ctrl+T** detaches the terminal and keeps runs alive.
+Closing the terminal has the same effect. Run `flimru` in the same workspace to
+return to the colored console history and the original Flutter process. Only
+one terminal can attach at a time. Multiple runs remain available as tabs.
+Use **q** or **Esc** in the live console to stop the selected run. Confirm
+**Ctrl+Q** to stop all runs and exit. Once the last run ends and no terminal
+is attached, the owner keeps ended logs for 15 seconds before exiting.
 
 Function keys are not used. Shortcuts use the **Control** key, not Command (⌘),
 and do not require changing macOS keyboard settings.
@@ -154,8 +208,9 @@ also lists each console directly. Tabs remain available in the device and
 configuration pickers while sessions exist. **●** means running and **○** means
 ended. The selected console has a highlighted tab. All eight tabs fit in the
 minimum terminal width; labels shorten to their number and state as needed.
-The console title shows the full device and configuration names. Use Ctrl+g,
-Left/Right and Enter to select tabs from the keyboard.
+Tabs show the device and Flutter flavor, or the launch configuration when no
+flavor is set. The console title shows the configuration, device and launch
+branch. Use Ctrl+g, Left/Right and Enter to select tabs from the keyboard.
 Ordinary reload, restart, DevTools, animation changes, typing and paste affect only
 the displayed instance. For an explicit batch request, choose **Reload all eligible** or
 **Restart all eligible** in Actions. The number in each action shows the current
@@ -171,17 +226,17 @@ to the device picker. Ctrl+w leaves running sessions intact: stop one with
 q/Esc first, then close its tab. The saved console from a single-device run
 also has a tab and can be closed the same way. **Ctrl+d** returns
 to the device picker without stopping the batch. **Ctrl+x** or **Actions → Stop all
-sessions** stops every instance; Ctrl+x again forces any remaining ones. Quit
-confirmation and terminal-loss cleanup include every running instance, even
-from the picker. The default single-device flow still returns to the picker
+sessions** stops every instance. Ctrl+x again forces any remaining ones.
+Confirmed Quit stops every running instance, even from the picker. The default single-device flow still returns to the picker
 automatically after the session ends.
 
 **Ctrl+n**, the **Add** button in wide consoles, or **Actions → Add session** opens
 a fresh device selection while existing sessions keep running. Choose a device
-and configuration, or check several devices in multi-device mode, then Run. New
-consoles join the existing ones and the first new console becomes active. Each
-addition may use a different launch configuration; selection mode can be changed
-without affecting running sessions. Ctrl+d also lets you choose additional runs.
+or check several devices in multi-device mode, then choose a configuration.
+If several worktrees exist, choose the destination. New consoles join the
+existing ones and the first new console becomes active. Each addition may use
+a different launch configuration. Changing selection mode leaves running
+sessions open. Ctrl+d also lets you choose additional runs.
 Launching the same configuration on a device where it is already running is
 blocked to avoid accidental duplicates; a stopped session can be launched again.
 
@@ -197,24 +252,35 @@ in that device's console, and other instances can continue. Each addition uses
 its selected configuration's arguments and environment; fixed application/server
 ports in your configuration must support simultaneous runs.
 
-## Run from linked Git worktrees
+## Choose a Git worktree for a run
 
-Press **w** in the device or configuration picker, click **Worktrees**, or
-choose **Actions → Switch worktree**. Filter the list by branch or path with
-**/**. Press **i** for the full checkout path and any reason it is unavailable.
-Use **Enter** to select the checkout and return to Devices. **r** refreshes the
-Git list after you add or remove a worktree.
+Choose your device and launch configuration first. When several Git worktrees
+exist, press **Enter** or click **Worktree** to list checkouts. Filter by branch
+or path with **/**, press **i** for the full checkout path, or press **r** to
+refresh the list. Press **Enter** or click **Run** to launch in the selected
+checkout. **Esc** returns to the configuration picker.
 
 Flimru looks for the same relative Flutter project and launch file in the
-selected checkout. It resolves the Flutter SDK and FVM settings there unless
-you passed an explicit SDK override. Launches already running stay open and
-each tab shows its launch branch. To run two worktrees at once, choose
-different devices. If a device is occupied by a run from another worktree in
-the window, Flimru shows the conflict before launching.
+selected checkout and resolves its Flutter SDK and FVM settings unless you set
+an explicit SDK. When running in a different checkout, the launch configuration
+must match a unique name and use the same Flutter flavor. To see configurations
+defined only in another checkout, press **w** in a picker or use **Actions →
+Switch catalog**. This returns you to device selection in that catalog.
 
-The CLI and MCP can inspect and control all sessions in the window by ID.
-For an agent to discover targets or start a new run, select the checkout where
-you opened Flimru. See [the agent guide](agents.md#run-from-any-flutter-checkout).
+Existing sessions stay open, and each console title shows its launch branch.
+To run two worktrees at once, choose different devices. Flimru reports a device
+conflict before starting a run in another worktree.
+
+All linked checkouts of the same Flutter project share one owner. A project
+in another subdirectory of the same repository has its own sessions. Run
+`flimru` from any linked checkout to attach. Returning to the picker shows
+the local checkout's catalog.
+
+The CLI and MCP default to the caller's project. Use
+`flimru session targets --worktree feature/login` to inspect another checkout.
+On start, pass the same `--worktree` and select a configuration from that
+checkout. This works even for a configuration defined only there and leaves
+the open picker catalog unchanged. See [the agent guide](agents.md#linked-worktrees).
 
 ## Search and export console output
 
@@ -289,6 +355,21 @@ requires a debug-only startup hook in the Flutter app which sets `timeDilation`
 before `runApp`. A new session starts by observing that app's current value;
 animation choices are not shared across consoles or saved globally.
 
+## Shared CLI and MCP sessions
+
+The five MCP tools and `flimru session` commands work without an open terminal.
+With no owner, `flimru session list` returns an empty list and
+`flimru session targets` scans devices and configurations on demand. A start
+creates or reuses the workspace owner. The same session ID works across
+detachments for logs, reload, restart and stop.
+
+Put shared settings before the action, for example
+`flimru session --project /path/to/app --fvm targets`. The first launcher sets
+the owner's explicit overrides, favorites file and refresh interval. Each
+checkout otherwise resolves its own SDK, launch file and project helpers.
+A conflicting explicit SDK or launch file is rejected. Existing runs remain controllable even if a launch file
+becomes invalid.
+
 ## `launch.json`
 
 The launcher accepts JSONC, including comments and trailing commas. Supported
@@ -298,7 +379,8 @@ configuration fields are `name`, `type`, `request`, `cwd`, `program`, `args`,
 grouping options are ignored. `type: "dart"` and
 `request: "launch"` are the supported values. `toolArgs` is preferred for
 Flutter command options. For compatibility, `args` is also forwarded as
-Flutter CLI flags; these are not VS Code or Dart debugger application args.
+Flutter CLI flags. A literal `--` ends option parsing across both arrays.
+Flimru preserves every following argument verbatim.
 Test configurations use a `program` such as `test` and run `flutter test`.
 
 The supported variables are `${workspaceFolder}` (also

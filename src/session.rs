@@ -75,6 +75,14 @@ impl EscapedSgr {
     }
 }
 
+struct ReapOnDrop(Box<dyn Child + Send + Sync>);
+
+impl Drop for ReapOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.wait();
+    }
+}
+
 pub struct Session {
     pub parser: vt100::Parser,
     #[cfg(unix)]
@@ -86,9 +94,12 @@ pub struct Session {
     /// Lifetime width bound: vt100 retains old scrollback rows across resize.
     pub max_columns: u16,
     pub visual_revision: u64,
-    child: Box<dyn Child + Send + Sync>,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
+    // Fields drop in declaration order. On macOS an exiting process can
+    // wait for its PTY to drain. Close both master handles before wait(),
+    // since the reader has already been cancelled and joined by then.
+    child: ReapOnDrop,
     output: Receiver<Output>,
     reader: Option<JoinHandle<()>>,
     cancelled: Arc<AtomicBool>,
@@ -105,11 +116,115 @@ pub struct Session {
 
 fn size(rows: u16, cols: u16) -> PtySize {
     PtySize {
-        rows: rows.max(1),
-        cols: cols.max(1),
+        // vt100 needs two columns for a wide glyph and two rows to wrap it.
+        rows: rows.max(2),
+        cols: cols.max(2),
         pixel_width: 0,
         pixel_height: 0,
     }
+}
+
+/// vt100's set_size truncates both grids at the bottom and right edges,
+/// even if those cells contain the most recent output. Replay only the
+/// drawing grid when necessary, letting ordinary VT wrapping and scrolling
+/// move any excess into the existing, bounded, full-color history.
+fn resize_screen(screen: &mut vt100::Screen, rows: u16, cols: u16) {
+    let (old_rows, old_cols) = screen.size();
+    if rows >= old_rows
+        && cols >= old_cols
+        && screen.cursor_position().1 < cols
+        && !screen.alternate_screen()
+        && screen.scrollback() == 0
+        && !(0..old_rows).any(|r| screen.row_wrapped(r))
+    {
+        screen.set_size(rows, cols);
+        return;
+    }
+
+    // Keep the child parser's partial UTF-8/escape sequence intact. These
+    // screen-only commands must never go to Flutter or the agent transcript.
+    let mut resize = vt100::Parser::new(2, 2, 0);
+    std::mem::swap(resize.screen_mut(), screen);
+    let alternate = resize.screen().alternate_screen();
+    // DEC mode 47 switches grids without clearing or saving cursor state.
+    // A cut through a wide glyph must not leave a dangling head on either
+    // grid, including a temporarily hidden primary console.
+    if alternate {
+        resize.process(b"\x1b[?47l");
+    }
+    let primary = prepare_grid(&mut resize, rows, cols);
+    let offset = resize.screen().scrollback();
+    resize.process(b"\x1b[?47h");
+    let secondary = prepare_grid(&mut resize, rows, cols);
+    resize.screen_mut().set_size(rows, cols);
+    resize.process(&secondary);
+    resize.process(b"\x1b[?47l");
+    resize.screen_mut().set_scrollback(offset);
+    resize.process(&primary);
+    if alternate {
+        resize.process(b"\x1b[?47h");
+    }
+    std::mem::swap(resize.screen_mut(), screen);
+}
+
+fn prepare_grid(parser: &mut vt100::Parser, rows: u16, cols: u16) -> Vec<u8> {
+    let offset = parser.screen().scrollback();
+    parser.screen_mut().set_scrollback(0);
+    let screen = parser.screen();
+    let (height, width) = screen.size();
+    let (row, col) = screen.cursor_position();
+    let mut lines: Vec<_> = screen.rows_formatted(0, width).collect();
+    // Preserve explicit blank lines through the cursor, but not unused
+    // space below it. A progress indicator may have moved the cursor up.
+    while lines.len() > usize::from(row) + 1 && lines.last().is_some_and(Vec::is_empty) {
+        lines.pop();
+    }
+    let used = lines.len() as u16;
+    let wrapped = (0..height).any(|r| screen.row_wrapped(r));
+    // At the right margin vt100 stores a pending wrap as col == width.
+    // set_size would clamp that cursor onto the final printed character.
+    let clipped = col >= cols
+        || (cols < width
+            && (0..used).any(|r| {
+                (cols..width).any(|c| {
+                    screen
+                        .cell(r, c)
+                        .is_some_and(|cell| cell.has_contents() || cell.is_wide_continuation())
+                })
+            }));
+    if !clipped && !wrapped {
+        // No reflow needed. Move complete physical rows to history in
+        // their original width before vt100 discards them.
+        let shift = used.saturating_sub(rows);
+        parser.screen_mut().set_scrollback(offset);
+        if shift > 0 {
+            parser.process(format!("\x1b[{shift}S\x1b[{shift}A").as_bytes());
+        }
+        return Vec::new();
+    }
+    let mut output = b"\x1b[m\x1b[2J\x1b[H".to_vec();
+    for (index, line) in lines.into_iter().enumerate() {
+        if index > 0 && !screen.row_wrapped(index as u16 - 1) {
+            output.extend_from_slice(b"\r\n");
+        }
+        output.extend_from_slice(&line);
+        // Each formatted row assumes default attributes at its start.
+        output.extend_from_slice(b"\x1b[m");
+    }
+    // For ordinary streamed output the replay already ends at the correct
+    // cursor, even when it moved with the text. Restore explicit positioning
+    // for a carriage return or a cursor within previously drawn output.
+    if row + 1 != used
+        || (col..width).any(|c| screen.cell(row, c).is_some_and(vt100::Cell::has_contents))
+    {
+        let target = row.saturating_sub(used.saturating_sub(rows));
+        output.extend_from_slice(
+            format!("\x1b[{};{}H", target + 1, col.saturating_add(1)).as_bytes(),
+        );
+    }
+    output.extend(screen.attributes_formatted());
+    parser.screen_mut().set_scrollback(offset);
+    output
 }
 
 #[cfg(unix)]
@@ -144,10 +259,11 @@ impl Session {
     /// Request colored child output while honoring explicit launch.json env overrides.
     pub fn start(plan: &RunCommand, rows: u16, cols: u16) -> Result<Self> {
         let mut args = plan.args.clone();
+        let options = crate::tool::before_separator(&plan.args);
         // Preserve an explicitly configured output file. Custom runners, tests,
         // and release builds continue to use console detection only.
         let service_directory = if plan.capture_vm_service
-            && !args.iter().any(|arg| {
+            && !options.iter().any(|arg| {
                 arg == "--vmservice-out-file" || arg.starts_with("--vmservice-out-file=")
             }) {
             let mut directory = tempfile::Builder::new();
@@ -158,12 +274,8 @@ impl Session {
                 directory.permissions(std::fs::Permissions::from_mode(0o700));
             }
             let directory = directory.tempdir()?;
-            let position = args
-                .iter()
-                .position(|arg| arg == "--")
-                .unwrap_or(args.len());
             args.insert(
-                position,
+                options.len(),
                 format!(
                     "--vmservice-out-file={}",
                     directory.path().join("service-uri").display()
@@ -173,8 +285,9 @@ impl Session {
         } else {
             None
         };
+        let initial_size = size(rows, cols);
         let pair = native_pty_system()
-            .openpty(size(rows, cols))
+            .openpty(initial_size)
             .context("Could not open a pseudo-terminal")?;
         let mut reader = pair.master.try_clone_reader()?;
         let writer = pair.master.take_writer()?;
@@ -262,7 +375,11 @@ impl Session {
             }
         });
         Ok(Self {
-            parser: vt100::Parser::new(rows.max(1), cols.max(1), Self::SCROLLBACK_CAPACITY),
+            parser: vt100::Parser::new(
+                initial_size.rows,
+                initial_size.cols,
+                Self::SCROLLBACK_CAPACITY,
+            ),
             #[cfg(unix)]
             log: Default::default(),
             #[cfg(unix)]
@@ -272,7 +389,7 @@ impl Session {
                     crate::batch_commands::HotExclusion::Test
                         | crate::batch_commands::HotExclusion::CustomRunner
                 )
-            ) && !plan.args.iter().any(|arg| {
+            ) && !options.iter().any(|arg| {
                 matches!(
                     arg.as_str(),
                     "--machine" | "--machine=true" | "--no-resident" | "--resident=false"
@@ -283,18 +400,17 @@ impl Session {
                     AnimationControl::with_service_file(directory.path().join("service-uri"))
                 }
                 None => AnimationControl::new(
-                    !plan
-                        .args
+                    !options
                         .iter()
                         .any(|arg| matches!(arg.as_str(), "--release" | "--release=true")),
                 ),
             },
             scrollback_len: 0,
-            max_columns: cols.max(1),
+            max_columns: initial_size.cols,
             visual_revision: 0,
-            child,
             master: pair.master,
             writer,
+            child: ReapOnDrop(child),
             output,
             reader: Some(reader_thread),
             cancelled,
@@ -354,7 +470,7 @@ impl Session {
 
     pub fn force_stop(&mut self) {
         #[cfg(unix)]
-        if let Some(pid) = self.child.process_id() {
+        if let Some(pid) = self.child.0.process_id() {
             // portable-pty starts the command as a new session/group leader.
             // Signal only the owned group, including build/SDK subprocesses.
             // SAFETY: kill accesses no Rust memory. portable-pty created this
@@ -365,7 +481,7 @@ impl Session {
         }
         #[cfg(not(unix))]
         {
-            let _ = self.child.kill();
+            let _ = self.child.0.kill();
         }
     }
 
@@ -412,7 +528,7 @@ impl Session {
         }
         self.update_scroll_bounds();
         if self.exited.is_none()
-            && let Some(status) = self.child.try_wait()?
+            && let Some(status) = self.child.0.try_wait()?
         {
             self.exited = Some((status, Instant::now()));
         }
@@ -423,7 +539,7 @@ impl Session {
                 // Tests and builds don't consume `q`; interrupt their owned group
                 // so Flutter has a chance to clean up before the hard deadline.
                 #[cfg(unix)]
-                if let Some(pid) = self.child.process_id() {
+                if let Some(pid) = self.child.0.process_id() {
                     // SAFETY: kill accesses no Rust memory; the negative id
                     // targets the group portable-pty created for this child.
                     unsafe {
@@ -464,10 +580,11 @@ impl Session {
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
-        if self.parser.screen().size() != (rows.max(1), cols.max(1)) {
-            self.master.resize(size(rows, cols))?;
-            self.parser.screen_mut().set_size(rows.max(1), cols.max(1));
-            self.max_columns = self.max_columns.max(cols.max(1));
+        let next = size(rows, cols);
+        if self.parser.screen().size() != (next.rows, next.cols) {
+            self.master.resize(next)?;
+            resize_screen(self.parser.screen_mut(), next.rows, next.cols);
+            self.max_columns = self.max_columns.max(next.cols);
             self.update_scroll_bounds();
             self.visual_revision = self.visual_revision.wrapping_add(1);
         }
@@ -505,7 +622,6 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
         self.force_stop();
-        let _ = self.child.wait();
         if let Some(reader) = self.reader.take() {
             #[cfg(unix)]
             {
@@ -521,6 +637,85 @@ impl Drop for Session {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[allow(clippy::unwrap_used)]
+    fn snapshot_text(parser: &vt100::Parser) -> String {
+        crate::console_snapshot::ConsoleSnapshot::capture(
+            parser.screen().clone(),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .plain_text()
+        .to_owned()
+    }
+
+    #[test]
+    fn attaching_shorter_keeps_the_colored_tail_and_earlier_scrollback() {
+        let mut parser = vt100::Parser::new(23, 109, 100);
+        for n in 0..31 {
+            parser.process(format!("line {n}\r\n").as_bytes());
+        }
+        parser.process(b"\x1b[38;2;12;200;99mREADY\x1b[m\r\n");
+        let before = snapshot_text(&parser);
+        parser.screen_mut().set_scrollback(4);
+        let anchor = parser.screen().rows(0, 77).next();
+        resize_screen(parser.screen_mut(), 9, 77);
+        assert_eq!(parser.screen().rows(0, 77).next(), anchor);
+        parser.screen_mut().set_scrollback(0);
+        assert_eq!(snapshot_text(&parser), before);
+        assert_eq!(parser.screen().cursor_position(), (8, 0));
+        assert_eq!(
+            parser.screen().cell(7, 0).unwrap().fgcolor(),
+            vt100::Color::Rgb(12, 200, 99)
+        );
+        resize_screen(parser.screen_mut(), 25, 115);
+        assert_eq!(snapshot_text(&parser), before);
+    }
+
+    #[test]
+    fn height_change_preserves_a_pending_wrap_at_the_right_margin() {
+        let mut parser = vt100::Parser::new(5, 6, 10);
+        parser.process(b"before");
+        resize_screen(parser.screen_mut(), 3, 6);
+        parser.process(b"after");
+        assert_eq!(snapshot_text(&parser), "beforeafter");
+    }
+
+    #[test]
+    fn narrowing_reflows_soft_wraps_and_preserves_partial_child_sequences() {
+        let mut parser = vt100::Parser::new(6, 12, 100);
+        parser.process(b"before\r\n\x1b[38;2;12;200;99mabcdefghijklmnop\x1b[3");
+        resize_screen(parser.screen_mut(), 4, 6);
+        assert_eq!(snapshot_text(&parser), "before\nabcdefghijklmnop");
+        assert_eq!(
+            parser.screen().cell(3, 0).unwrap().fgcolor(),
+            vt100::Color::Rgb(12, 200, 99)
+        );
+        parser.process(b"1mQ\xf0\x9f");
+        resize_screen(parser.screen_mut(), 8, 24);
+        parser.process(b"\x9a\x80");
+        assert_eq!(snapshot_text(&parser), "before\nabcdefghijklmnopQ🚀");
+        assert_eq!(
+            parser.screen().cell(1, 16).unwrap().fgcolor(),
+            vt100::Color::Idx(1)
+        );
+    }
+
+    #[test]
+    fn shrinking_through_a_wide_glyph_keeps_both_grids_safe_to_erase() {
+        let mut parser = vt100::Parser::new(4, 8, 10);
+        parser.process("abc界\x1b[?47habc界".as_bytes());
+        resize_screen(parser.screen_mut(), 4, 4);
+        assert!(parser.screen().alternate_screen());
+        for _ in 0..2 {
+            assert!(parser.screen().contents().contains('界'));
+            parser.process(b"\x1b[H\x1b[K\x1b[?47l");
+        }
+        let mut session = Session::start(&command("exec sleep 30"), 0, 0).unwrap();
+        assert_eq!(session.parser.screen().size(), (2, 2));
+        session.parser.process("界界界".as_bytes());
+        session.resize(1, 1).unwrap();
+        assert_eq!(session.parser.screen().size(), (2, 2));
+    }
 
     #[test]
     fn escaped_device_colors_survive_chunk_boundaries_and_preserve_other_text() {
@@ -663,6 +858,34 @@ mod tests {
         }
         assert!(session.parser.screen().contents().contains("key:h"));
         assert!(session.parser.screen().contents().contains("key:v"));
+    }
+
+    #[test]
+    fn dropping_a_session_with_backlogged_output_closes_the_pty_and_reaps_the_child() {
+        let mut session = Session::start(&command("exec yes 'streaming output'"), 10, 40).unwrap();
+        let pid = session.child.0.process_id().unwrap() as libc::pid_t;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !session.parser.screen().contents().contains("streaming") {
+            assert!(Instant::now() < deadline);
+            session.tick().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Stop consuming so a busy writer can fill the PTY and reader queue.
+        thread::sleep(Duration::from_millis(100));
+        let (done, finished) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            drop(session);
+            let _ = done.send(());
+        });
+        finished.recv_timeout(Duration::from_secs(3)).unwrap();
+        // SAFETY: a null status pointer is permitted, and this pid identifies
+        // only the child spawned above. An unreaped zombie would return pid.
+        let result = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(result, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
     }
 
     #[test]

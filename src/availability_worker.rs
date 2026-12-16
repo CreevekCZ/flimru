@@ -3,6 +3,7 @@ use flimru::{
     availability::{self, Assessment},
     config::LaunchFile,
     device::Device,
+    platforms::Catalog,
     tool::FlutterTool,
 };
 use std::sync::{
@@ -14,6 +15,7 @@ use std::sync::{
 struct Job {
     generation: u64,
     launch: Arc<LaunchFile>,
+    platforms: Arc<Catalog>,
     tool: FlutterTool,
     targets: Vec<Device>,
     ownit: bool,
@@ -54,6 +56,7 @@ impl Worker {
         &self,
         generation: u64,
         launch: Arc<LaunchFile>,
+        platforms: Arc<Catalog>,
         tool: FlutterTool,
         targets: Vec<Device>,
         ownit: bool,
@@ -67,6 +70,7 @@ impl Worker {
         *job = Some(Job {
             generation,
             launch,
+            platforms,
             tool,
             targets,
             ownit,
@@ -147,8 +151,14 @@ fn run(shared: Arc<Shared>, sender: mpsc::SyncSender<Results>) {
             if !current(&shared, job.generation) {
                 break;
             }
-            let mut assessment =
-                availability::assess(&job.launch, entry, &job.tool, &targets, job.ownit);
+            let mut assessment = availability::assess_with_catalog(
+                &job.launch,
+                entry,
+                &job.tool,
+                &targets,
+                job.ownit,
+                Some(&job.platforms),
+            );
             assessment.plans.clear();
             chunk.push((index, assessment));
             if chunk.len() == 128 {
@@ -190,10 +200,18 @@ mod tests {
             name: "Old target".into(),
             platform: "ios".into(),
             available: true,
+            modes: Default::default(),
             favorite: false,
         };
         let worker = Worker::default();
-        worker.request(1, launch.clone(), tool.clone(), vec![old.clone()], false);
+        worker.request(
+            1,
+            launch.clone(),
+            Default::default(),
+            tool.clone(),
+            vec![old.clone()],
+            false,
+        );
         let deadline = Instant::now() + Duration::from_secs(5);
         // Wait until an old result exists before changing context. More old
         // results may already be queued; draining generation 2 must reject them.
@@ -211,7 +229,7 @@ mod tests {
             name: "New target".into(),
             ..old
         };
-        worker.request(2, launch, tool, vec![new], false);
+        worker.request(2, launch, Default::default(), tool, vec![new], false);
         let mut received = std::collections::BTreeSet::new();
         while received.len() < 1024 {
             for (index, assessment) in worker.drain(2) {
@@ -255,8 +273,8 @@ mod tests {
             prefix: Vec::new(),
             workspace,
         };
-        worker.request(1, old, tool.clone(), Vec::new(), false);
-        worker.request(2, new, tool, Vec::new(), false);
+        worker.request(1, old, Default::default(), tool.clone(), Vec::new(), false);
+        worker.request(2, new, Default::default(), tool, Vec::new(), false);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let results = worker.drain(2);

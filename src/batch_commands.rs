@@ -105,7 +105,7 @@ impl HotCapabilities {
         if config.is_test() {
             return Self::Unsupported(HotExclusion::Test);
         }
-        let args = || config.tool_args.iter().chain(&config.args);
+        let args = || config.options();
         // Match LaunchConfig's mode argument semantics, including =true. Any
         // non-debug mode excludes the run even if another flag claims debug.
         if config.flutter_mode.as_deref() == Some("release")

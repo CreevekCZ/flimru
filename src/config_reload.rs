@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::config::LaunchFile;
+use crate::{config::LaunchFile, project};
 
 pub const MAX_LAUNCH_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const RELOAD_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -28,6 +28,7 @@ pub enum ReloadSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReloadError {
     Missing,
+    MissingProject,
     PermissionDenied,
     NotRegularFile,
     TooLarge,
@@ -40,6 +41,7 @@ impl fmt::Display for ReloadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Missing => "Launch configuration file was not found.",
+            Self::MissingProject => "No launch file or readable Flutter pubspec.yaml with a Flutter SDK dependency was found.",
             Self::PermissionDenied => "Permission denied reading the launch configuration file.",
             Self::NotRegularFile => "Launch configuration path must be a regular file.",
             Self::TooLarge => "Launch configuration file exceeds the 4 MiB input limit.",
@@ -64,7 +66,16 @@ pub struct ReloadResult {
 /// Startup and `--check` use the same bounded reader and safe parser errors as
 /// background reloads. Call before entering the interactive UI.
 pub fn load_bounded(path: &Path, workspace: &Path) -> Result<LaunchFile, ReloadError> {
-    let observation = read_observation(path, || false).ok_or(ReloadError::ReadFailed)?;
+    load_project(path, workspace, true)
+}
+
+pub(crate) fn load_project(
+    path: &Path,
+    workspace: &Path,
+    explicit: bool,
+) -> Result<LaunchFile, ReloadError> {
+    let observation =
+        observe_project(path, workspace, explicit, || false).ok_or(ReloadError::ReadFailed)?;
     parse_observation(observation, path, workspace)
 }
 
@@ -81,15 +92,26 @@ impl ConfigReloader {
     /// The initial file version is observed and published, even if startup has
     /// already loaded a catalog. This closes the startup-load/worker-start race.
     pub fn new(path: PathBuf, workspace: PathBuf) -> io::Result<Self> {
-        Self::with_interval(path, workspace, RELOAD_POLL_INTERVAL)
+        Self::for_project(path, workspace, true)
     }
 
-    fn with_interval(path: PathBuf, workspace: PathBuf, interval: Duration) -> io::Result<Self> {
+    /// Require a file for explicit paths and already-file-backed catalogs.
+    /// Only a project using built-ins may continue to watch for its first file.
+    pub fn for_project(path: PathBuf, workspace: PathBuf, explicit: bool) -> io::Result<Self> {
+        Self::with_interval(path, workspace, RELOAD_POLL_INTERVAL, explicit)
+    }
+
+    fn with_interval(
+        path: PathBuf,
+        workspace: PathBuf,
+        interval: Duration,
+        explicit: bool,
+    ) -> io::Result<Self> {
         let shared = Arc::new(Shared::default());
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("flimru-config-reload".into())
-            .spawn(move || run_worker(worker_shared, path, workspace, interval))?;
+            .spawn(move || run_worker(worker_shared, path, workspace, interval, explicit))?;
         Ok(Self {
             shared,
             worker: Some(worker),
@@ -170,6 +192,7 @@ struct Control {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Observation {
     Content(Vec<u8>),
+    Builtin { pubspec: Vec<u8>, main: bool },
     Error(ReloadError),
 }
 
@@ -200,7 +223,13 @@ impl Debounce {
     }
 }
 
-fn run_worker(shared: Arc<Shared>, path: PathBuf, workspace: PathBuf, interval: Duration) {
+fn run_worker(
+    shared: Arc<Shared>,
+    path: PathBuf,
+    workspace: PathBuf,
+    interval: Duration,
+    mut require_file: bool,
+) {
     let mut debounce = Debounce::default();
     let mut next_poll = Instant::now();
     loop {
@@ -225,7 +254,9 @@ fn run_worker(shared: Arc<Shared>, path: PathBuf, workspace: PathBuf, interval: 
             (source, control.generation)
         };
         next_poll = Instant::now() + interval;
-        let Some(observation) = read_observation(&path, || shared.cancelled()) else {
+        let Some(observation) =
+            observe_project(&path, &workspace, require_file, || shared.cancelled())
+        else {
             return;
         };
         let observation = match source {
@@ -250,6 +281,9 @@ fn run_worker(shared: Arc<Shared>, path: PathBuf, workspace: PathBuf, interval: 
             }
             control.generation
         };
+        // Once a file has been observed, deletion should still trigger the
+        // normal missing-file guard, never a silent switch back to Debug.
+        require_file |= matches!(observation, Observation::Content(_));
         let result = parse_observation(observation, &path, &workspace);
         shared.publish(ReloadResult {
             generation,
@@ -257,6 +291,40 @@ fn run_worker(shared: Arc<Shared>, path: PathBuf, workspace: PathBuf, interval: 
             result,
         });
     }
+}
+
+pub(crate) fn read_pubspec(workspace: &Path) -> Option<Vec<u8>> {
+    match read_observation(&workspace.join("pubspec.yaml"), || false)? {
+        Observation::Content(bytes) => Some(bytes),
+        _ => None,
+    }
+}
+
+fn observe_project(
+    path: &Path,
+    workspace: &Path,
+    require_file: bool,
+    cancelled: impl Fn() -> bool,
+) -> Option<Observation> {
+    let observation = read_observation(path, &cancelled)?;
+    if require_file
+        || observation != Observation::Error(ReloadError::Missing)
+        || path != workspace.join(project::LAUNCH_PATH)
+        || !project::launch_missing(workspace)
+    {
+        return Some(observation);
+    }
+    // Include both inputs in the debounce key. Only parse the YAML on a
+    // confirmed change, not on every poll while the launch file is absent.
+    Some(
+        match read_observation(&workspace.join("pubspec.yaml"), cancelled)? {
+            Observation::Content(pubspec) => Observation::Builtin {
+                pubspec,
+                main: project::has_main(workspace),
+            },
+            _ => Observation::Error(ReloadError::MissingProject),
+        },
+    )
 }
 
 fn read_observation(path: &Path, cancelled: impl Fn() -> bool) -> Option<Observation> {
@@ -322,6 +390,7 @@ fn parse_observation(
 ) -> Result<LaunchFile, ReloadError> {
     match observation {
         Observation::Error(error) => Err(error),
+        Observation::Builtin { pubspec, main } => project::builtins(workspace, &pubspec, main),
         Observation::Content(contents) => {
             let raw = std::str::from_utf8(&contents).map_err(|_| ReloadError::InvalidUtf8)?;
             LaunchFile::parse(raw, path, workspace).map_err(|_| ReloadError::InvalidConfiguration)
@@ -487,6 +556,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn project_worker_observes_new_entry_point_then_requires_the_adopted_file()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        let path = root.join(project::LAUNCH_PATH);
+        std::fs::write(
+            root.join("pubspec.yaml"),
+            "dependencies: {flutter: {sdk: flutter}}",
+        )?;
+        let mut reloader = ConfigReloader::with_interval(
+            path.clone(),
+            root.to_owned(),
+            Duration::from_millis(5),
+            false,
+        )?;
+        assert!(wait_result(&mut reloader)?.result?.entries.is_empty());
+        std::fs::create_dir(root.join("lib"))?;
+        std::fs::write(root.join("lib/main.dart"), "")?;
+        let initial = wait_result(&mut reloader)?.result?;
+        assert!(project::is_builtin(&initial));
+        assert_eq!(initial.entries.len(), 3);
+        assert!(!root.join(".vscode").exists());
+        std::fs::create_dir(root.join(".vscode"))?;
+        std::fs::write(&path, "broken")?;
+        assert_eq!(
+            wait_result(&mut reloader)?.result,
+            Err(ReloadError::InvalidConfiguration)
+        );
+        std::fs::write(&path, r#"{"configurations":[{"name":"Staging"}]}"#)?;
+        reloader.request_reload();
+        let updated = wait_result(&mut reloader)?;
+        assert_eq!(updated.source, ReloadSource::Manual);
+        assert_eq!(updated.result?.entries[0].name, "Staging");
+        std::fs::remove_file(&path)?;
+        assert_eq!(
+            wait_result(&mut reloader)?.result,
+            Err(ReloadError::Missing)
+        );
+        Ok(())
+    }
+
     const CHILD_TEST: &str = "config_reload::tests::worker_subprocess_child";
     const CHILD_CASE: &str = "FLIMRU_CONFIG_RELOAD_TEST_CASE";
     const CHILD_FIXTURE: &str = "FLIMRU_CONFIG_RELOAD_TEST_FIXTURE";
@@ -622,6 +733,7 @@ mod tests {
             path.clone(),
             fixture.to_owned(),
             Duration::from_millis(5),
+            true,
         )?;
         let first = wait_result(&mut reloader)?;
         assert_eq!(first.source, ReloadSource::Automatic);
@@ -671,7 +783,7 @@ mod tests {
         let path = fixture.join("launch.json");
         std::fs::write(&path, r#"{"configurations":[]}"#)?;
         let mut reloader =
-            ConfigReloader::with_interval(path, fixture.to_owned(), Duration::from_secs(60))?;
+            ConfigReloader::with_interval(path, fixture.to_owned(), Duration::from_secs(60), true)?;
         reloader.request_reload();
         wait_result(&mut reloader)?;
         assert_drop_finishes(reloader, fixture)?;
@@ -708,6 +820,7 @@ mod tests {
             path.clone(),
             fixture.to_owned(),
             Duration::from_secs(60),
+            true,
         )?;
         reloader.request_reload();
         assert!(wait_result(&mut reloader)?.result.is_ok());

@@ -56,6 +56,7 @@ fn live(directory: &Path, name: &str, capabilities: HotCapabilities, reading: bo
             name: name.into(),
             platform: "android".into(),
             available: true,
+            modes: Default::default(),
             favorite: false,
         },
         "Launch-time debug".into(),

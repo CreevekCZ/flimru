@@ -9,6 +9,8 @@ use std::{
 #[derive(Default)]
 pub struct Clipboard {
     job: Option<Job>,
+    /// Origin of the current viewer, independent of the owner process.
+    pub remote: bool,
 }
 
 struct Job {
@@ -30,10 +32,7 @@ impl Clipboard {
             bail!("Selection exceeds the 128 KiB clipboard limit; select a smaller range.");
         }
         self.job.take();
-        if cfg!(target_os = "macos")
-            && std::env::var_os("SSH_CONNECTION").is_none()
-            && std::env::var_os("SSH_TTY").is_none()
-        {
+        if cfg!(target_os = "macos") && !self.remote {
             let mut command = Command::new("/usr/bin/pbcopy");
             command.env("LC_ALL", "en_US.UTF-8");
             self.start(command, text)?;
@@ -83,6 +82,16 @@ impl Clipboard {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_viewer_always_uses_terminal_clipboard() {
+        let mut clipboard = Clipboard {
+            remote: true,
+            ..Default::default()
+        };
+        assert_eq!(clipboard.copy("sample").unwrap().as_deref(), Some("sample"));
+        assert!(clipboard.job.is_none());
+    }
 
     #[test]
     fn oversized_selection_is_rejected_without_spawning_a_process() {

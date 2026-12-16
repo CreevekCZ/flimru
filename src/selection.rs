@@ -70,24 +70,29 @@ impl Selection {
         Some(selection)
     }
 
-    /// Own the existing bounded PTY history, independent of future output/eviction.
-    pub fn capture_history(
+    /// Only attach a full history after the caller has checked its memory budget.
+    pub fn attach_history(&mut self, mut frozen: vt100::Screen, start_row: u16) {
+        let offset = frozen.scrollback();
+        frozen.set_scrollback(usize::MAX);
+        let rows = frozen.scrollback();
+        self.top = rows.saturating_sub(offset) + usize::from(start_row);
+        self.anchor.0 += self.top;
+        self.end = self.anchor;
+        self.history = Some(History {
+            screen: frozen,
+            rows,
+        });
+    }
+
+    #[cfg(test)]
+    fn capture_history(
         screen: &vt100::Screen,
         start_row: u16,
         area: Rect,
         point: Position,
     ) -> Option<Self> {
         let mut selection = Self::capture(screen, start_row, area, point)?;
-        let mut frozen = screen.clone();
-        frozen.set_scrollback(usize::MAX);
-        let rows = frozen.scrollback();
-        selection.top = rows.saturating_sub(screen.scrollback()) + usize::from(start_row);
-        selection.anchor.0 += selection.top;
-        selection.end = selection.anchor;
-        selection.history = Some(History {
-            screen: frozen,
-            rows,
-        });
+        selection.attach_history(screen.clone(), start_row);
         Some(selection)
     }
 

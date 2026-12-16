@@ -6,24 +6,34 @@ Pick a device, run a Flutter launch configuration, and hot reload from your term
 
 ## Features
 
-- **Find devices.** Discover Flutter targets in the background, save favorites,
-  and filter the device list with your keyboard or mouse.
+- **Find compatible devices.** A web-only project shows web targets and hides
+  phones, including saved favorites. Press **u** to inspect incompatible devices.
+  Discover Flutter targets in the background and filter by name, platform or ID.
 - **Use your launch configurations.** Run Flutter apps and tests from VS Code's
   `.vscode/launch.json` with FVM support. Flimru reloads configuration changes
   automatically and explains why a configuration is unavailable.
+- **Run simple projects without a launch file.** For a Flutter app with
+  `pubspec.yaml` and `lib/main.dart`, Flimru provides read-only Debug, Profile,
+  and Release options. Use **Custom run** for a one-off entry point, mode, or
+  flavor. For best results, provide `.vscode/launch.json` even for simple apps.
+  Discovery never writes one or guesses flavors.
 - **Run up to eight sessions.** Launch on multiple devices, add sessions while
   others are running, and switch between independent console tabs.
-- **Switch Git worktrees.** Pick a linked checkout to use its launch
-  configurations and SDK. Existing sessions keep running, and their tabs show
-  the branches they launched from.
+- **Choose a Git worktree when you run.** When several worktrees exist, choose
+  the checkout after selecting a device and launch configuration. Flimru uses
+  that checkout's matching configuration and SDK. Its console title shows the
+  branch, and existing sessions keep running. Projects with one checkout or
+  outside Git run directly.
 - **Control live runs.** Hot reload, hot restart, and open DevTools on
   supported runs. Reload or restart all eligible sessions together, or slow
   animations in a supported debug or profile app.
 - **Search and export console output.** Search retained logs, filter recognized
   errors and warnings, copy selected text, and export logs as plain text.
-- **Share sessions with coding agents.** Use MCP or the `flimru session` CLI
-  to start runs from the window's original checkout. List sessions across
-  worktrees and use their IDs to inspect them, read logs, reload, restart, or stop.
+- **Share sessions with coding agents.** MCP and `flimru session` work without
+  an open Flimru terminal. Linked worktrees of the same Flutter project share
+  one background owner. Agents can select a worktree per run. Open `flimru`
+  from any linked checkout to see the same colored consoles without rebuilding.
+  **Ctrl+T** detaches and leaves runs alive.
 
 ## Install
 
@@ -44,9 +54,20 @@ and install from that clone with cargo install --locked --path .
 In my user-level MCP settings, register a stdio server named flimru. Use the
 installed binary's absolute path with mcp as its only argument. Add this rule
 to my global agent instructions:
-For Flutter runs, reuse a matching Flimru session. Use Flimru to start runs,
-read logs, and reload, restart, or stop. If MCP is unavailable, use
-flimru session from the Flutter checkout.
+For Flutter runs, call flimru_sessions first and reuse a matching session.
+Match the workspace as well as the device and configuration. For a linked
+worktree, pass its worktrees[].selector as worktree to both flimru_targets and
+flimru_start. Use flimru_targets before starting. In the selected workspace,
+prefer .vscode/launch.json even for simple apps. If missing, inspect Gradle product
+flavors, Xcode shared schemes, Dart entry points, scripts, and project docs.
+When authorized, create .vscode/launch.json with all verified configurations
+and flavors. Never guess or write secrets. Call flimru_targets again after
+creation using the same worktree. If editing is outside the task, use an
+appropriate built-in or one-off option.
+Use flimru_start with the chosen device and configuration, then flimru_logs
+and flimru_control for logs, reload, restart, and stop. If MCP is unavailable,
+use flimru session in the same checkout. No open Flimru terminal is needed.
+Use device tools to view and interact with the app.
 
 Check flimru --version and confirm the server is registered. Tell me if I need
 to restart the agent.
@@ -54,7 +75,8 @@ to restart the agent.
 
 **From source:** Clone [Flimru](https://github.com/CreevekCZ/flimru) and run `cargo install --locked --path .` from that clone.
 
-Open `flimru` and your agent in the Flutter checkout you want to run. The setup works across your projects.
+Start your agent in the Flutter checkout you want to run. Open `flimru` there
+whenever you want the interactive console.
 
 ![Flimru console with two live device tabs and a successful hot reload](docs/screenshots/live-console.png)
 

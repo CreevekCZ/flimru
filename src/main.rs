@@ -3,6 +3,7 @@ mod batch_report;
 mod clipboard;
 pub mod console_search;
 mod console_style;
+mod custom_run;
 pub mod export_dialog;
 mod runs;
 mod selection;
@@ -28,11 +29,12 @@ use flimru::{
     availability::{self, Assessment},
     batch_commands::{self, BatchReport, BatchTarget, HotCommand, SendFailure},
     config::{LaunchFile, SourceEntry},
-    config_reload::{self, ConfigReloader, ReloadError, ReloadResult, ReloadSource},
+    config_reload::{ConfigReloader, ReloadError, ReloadResult, ReloadSource},
     console_review::{ReviewTicket, ReviewWorker, SeverityFilter},
     console_snapshot,
     device::{Device, Discovery, DiscoveryEvent, merge_devices},
     log_export::{self, ExportError, ExportMetadata, ExportRequest, ExportWorker, SavedExport},
+    platforms, project,
     session::Session,
     state::{self, State},
     tool::{FlutterTool, has_ownit_helpers},
@@ -52,7 +54,7 @@ use std::{
 #[command(
     version,
     args_conflicts_with_subcommands = true,
-    about = "Persistent Flutter launcher using .vscode/launch.json"
+    about = "Launch Flutter apps with project configurations or built-in modes and attach to live runs"
 )]
 struct Options {
     #[cfg(unix)]
@@ -61,6 +63,29 @@ struct Options {
     /// Flutter workspace (defaults to current directory; searches parent directories).
     #[arg(value_name = "PROJECT")]
     project: Option<PathBuf>,
+    #[command(flatten)]
+    settings: Settings,
+    #[cfg(unix)]
+    #[arg(long, hide = true)]
+    session_owner: Option<PathBuf>,
+    /// Validate the launch catalog and SDK resolution without running Flutter.
+    #[arg(long)]
+    check: bool,
+    /// Leave mouse input to your terminal (for text selection/copying).
+    #[arg(long)]
+    no_mouse: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Devices,
+    Configs,
+    Console,
+    LastLog,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+struct Settings {
     /// Explicit launch.json path (resolved relative to PROJECT).
     #[arg(long)]
     launch: Option<PathBuf>,
@@ -76,26 +101,12 @@ struct Options {
     /// Override the favorites/settings file.
     #[arg(long)]
     state: Option<PathBuf>,
-    /// Validate launch.json and SDK resolution without running Flutter or entering the TUI.
-    #[arg(long)]
-    check: bool,
     /// Disable automatic use of OWNIT's secrets guard and Designed-for-iPad helper.
     #[arg(long)]
     no_project_helpers: bool,
-    /// Leave mouse input to your terminal (for text selection/copying).
-    #[arg(long)]
-    no_mouse: bool,
     /// Start in multi-device selection mode (up to eight devices per batch).
     #[arg(long)]
     multi: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Page {
-    Devices,
-    Configs,
-    Console,
-    LastLog,
 }
 
 struct RestoreTerminal;
@@ -173,7 +184,7 @@ struct AvailabilityView {
     catalog: Option<Arc<LaunchFile>>,
     generation: u64,
     worker: Option<availability_worker::Worker>,
-    targets: Vec<(String, String, String)>,
+    targets: Vec<(String, String, String, flimru::device::DeviceModes)>,
     ownit: bool,
     assessments: std::collections::HashMap<usize, Assessment>,
     synchronous_overrides: std::collections::HashSet<usize>,
@@ -216,7 +227,15 @@ impl std::ops::Index<usize> for VisibleEntries<'_> {
 }
 
 pub(crate) struct App {
+    #[cfg(unix)]
+    detach: bool,
+    #[cfg(unix)]
+    terminal_output: Vec<u8>,
+    initial_scan: bool,
+    discovery_error: Option<String>,
+    custom_run: Option<custom_run::Dialog>,
     worktrees: Option<worktree_picker::Worktrees>,
+    pending_worktree_launch: Option<PendingWorktreeLaunch>,
     refresh_interval: Duration,
     selection: Option<selection::Selection>,
     clipboard: clipboard::Clipboard,
@@ -240,6 +259,8 @@ pub(crate) struct App {
     persistence_enabled: bool,
     discovered: Vec<Device>,
     devices: Vec<Device>,
+    platforms: Arc<platforms::Catalog>,
+    show_incompatible: bool,
     device_index: usize,
     config_index: usize,
     show_unavailable: bool,
@@ -266,8 +287,7 @@ pub(crate) struct App {
     pending_export: Option<PendingExport>,
     last_operation: Option<String>,
     last_log: Option<vt100::Parser>,
-    // The last single run moves to the saved console without losing its ID or transcript.
-    #[cfg(unix)]
+    // The last single run moves to the saved console without losing its metadata or transcript.
     last_session: Option<runs::Run>,
     last_log_source: Option<console_search::SearchSource>,
     last_log_max_columns: u16,
@@ -279,6 +299,97 @@ pub(crate) struct App {
     help: bool,
     quit_confirmation: bool,
     dragging_scrollbar: Option<ScrollDrag>,
+}
+
+struct LaunchIntent {
+    shared: bool,
+    remember: bool,
+}
+
+struct PendingWorktreeLaunch {
+    catalog: Arc<LaunchFile>,
+    source_index: usize,
+    devices: Vec<Device>,
+    flavor: Option<String>,
+}
+
+impl PendingWorktreeLaunch {
+    fn custom(&self) -> bool {
+        self.catalog.source == flimru::config::LaunchSource::Custom
+    }
+
+    fn prepare(
+        &self,
+        launch: &LaunchFile,
+        tool: &FlutterTool,
+        ownit: bool,
+    ) -> Result<(flimru::config::LaunchConfig, Vec<flimru::tool::RunCommand>)> {
+        // A one-off entry is relative to the chosen checkout. Revalidate it
+        // there and plan with that checkout's SDK and helper settings.
+        let one_off;
+        let launch = if self.custom() {
+            let config = self
+                .catalog
+                .configurations
+                .first()
+                .context("Missing custom configuration")?;
+            one_off = project::custom(
+                &launch.workspace,
+                config.program.as_deref().context("Missing custom entry")?,
+                config.mode(),
+                self.flavor.as_deref(),
+            )?;
+            &one_off
+        } else {
+            launch
+        };
+        if project::is_builtin(&self.catalog) != project::is_builtin(launch) {
+            bail!(
+                "The destination uses a different launch catalog. Switch catalogs and choose the configuration there."
+            );
+        }
+        let name = &self.catalog.entries[self.source_index].name;
+        let entry = if launch.workspace == self.catalog.workspace {
+            preserve_config_source(&self.catalog, launch, Some(self.source_index))
+                .and_then(|index| launch.entries.get(index))
+                .context("The selected configuration changed. Press Esc to select it again.")?
+        } else {
+            let mut matching = launch.entries.iter().filter(|entry| &entry.name == name);
+            let entry = matching
+                .next()
+                .with_context(|| format!("Configuration {name} not found in this worktree."))?;
+            if matching.next().is_some() {
+                bail!("Configuration {name} is ambiguous in this worktree.");
+            }
+            entry
+        };
+        let targets = self.devices.iter().collect::<Vec<_>>();
+        let assessment = availability::assess(launch, entry, tool, &targets, ownit);
+        if !assessment.runnable() {
+            let reasons = assessment
+                .reasons
+                .iter()
+                .take(4)
+                .map(|reason| reason.display())
+                .collect::<Vec<_>>();
+            bail!(
+                "Configuration {name} is unavailable here. {}",
+                reasons.join(" ")
+            );
+        }
+        if assessment
+            .plans
+            .iter()
+            .any(|plan| plan.flavor() != self.flavor.as_deref())
+        {
+            bail!("Configuration {name} uses a different Flutter flavor in this worktree.");
+        }
+        let config = entry
+            .configuration
+            .and_then(|index| launch.configurations.get(index))
+            .context("The selected configuration could not be loaded.")?;
+        Ok((config.clone(), assessment.plans))
+    }
 }
 
 /// At most one export capture/write and its optional editable prompt. Closing
@@ -333,30 +444,43 @@ fn preserve_config_source(
     matching.next().is_none().then_some(matched.source_index)
 }
 
-fn paths(options: &Options) -> Result<(PathBuf, PathBuf)> {
-    let start = std::fs::canonicalize(options.project.clone().unwrap_or(std::env::current_dir()?))
-        .context("Project directory not found")?;
-    if !start.is_dir() {
-        bail!("PROJECT must be a directory");
-    }
-    if let Some(path) = &options.launch {
-        let launch = if path.is_absolute() {
-            path.clone()
-        } else {
-            start.join(path)
-        };
-        return Ok((start, launch));
-    }
-    for workspace in start.ancestors() {
-        let launch = workspace.join(".vscode/launch.json");
-        if launch.is_file() {
-            return Ok((workspace.to_path_buf(), launch));
+impl Settings {
+    fn workspace(&self, project: Option<PathBuf>) -> Result<PathBuf> {
+        let start = project
+            .unwrap_or(std::env::current_dir()?)
+            .canonicalize()
+            .context("Project directory not found")?;
+        if !start.is_dir() {
+            bail!("PROJECT must be a directory");
         }
+        // Explicit files are relative to the supplied directory, even when
+        // nested under a different launch workspace.
+        if self.launch.is_some() {
+            return Ok(start);
+        }
+        let nearest = project::discover(&start).ok();
+        #[cfg(unix)]
+        if let Some(owner) = shared::existing_workspace(&start, nearest.as_deref())? {
+            return Ok(owner);
+        }
+        Ok(nearest.unwrap_or(start))
     }
-    bail!(
-        "No .vscode/launch.json found in {} or its parents. Pass PROJECT or --launch <path>.",
-        start.display()
-    )
+
+    fn path(&self, workspace: &Path) -> PathBuf {
+        workspace.join(
+            self.launch
+                .as_deref()
+                .unwrap_or(Path::new(".vscode/launch.json")),
+        )
+    }
+
+    fn catalog(&self, workspace: &Path) -> Result<(LaunchFile, FlutterTool)> {
+        let path = self.path(workspace);
+        let launch = project::load(&path, workspace, self.launch.is_some())
+            .with_context(|| format!("Check {}", path.display()))?;
+        let tool = FlutterTool::resolve(workspace, self.flutter.as_deref(), self.fvm)?;
+        Ok((launch, tool))
+    }
 }
 
 fn main() -> Result<()> {
@@ -365,10 +489,15 @@ fn main() -> Result<()> {
     if let Some(command) = options.command {
         return shared::run(command);
     }
-    let (workspace, path) = paths(&options)?;
-    let launch = config_reload::load_bounded(&path, &workspace)?;
-    let tool = FlutterTool::resolve(&workspace, options.flutter.as_deref(), options.fvm)?;
+    let settings = options.settings;
+    #[cfg(unix)]
+    if let Some(workspace) = options.session_owner {
+        return shared::owner(workspace, settings);
+    }
+    let workspace = settings.workspace(options.project)?;
     if options.check {
+        let (launch, tool) = settings.catalog(&workspace)?;
+        let path = &launch.path;
         println!(
             "Project: {}\nLaunch: {}\nFlutter: {}{}\n{} launch configurations",
             workspace.display(),
@@ -381,6 +510,16 @@ fn main() -> Result<()> {
             },
             launch.configurations.len()
         );
+        if project::is_builtin(&launch) {
+            println!(
+                "No .vscode/launch.json. Using in-memory options. A project launch file is recommended even for simple apps."
+            );
+            if launch.entries.is_empty() {
+                println!(
+                    "No lib/main.dart. Supply an entry point with Custom run or session start --entry."
+                );
+            }
+        }
         for entry in &launch.entries {
             println!("  {}", entry.name);
             let assessment = availability::assess(
@@ -388,7 +527,7 @@ fn main() -> Result<()> {
                 entry,
                 &tool,
                 &[],
-                !options.no_project_helpers && has_ownit_helpers(&workspace),
+                !settings.no_project_helpers && has_ownit_helpers(&workspace),
             );
             for reason in assessment.reasons {
                 println!("    Cannot launch: {}", reason.display());
@@ -405,7 +544,25 @@ fn main() -> Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!("An interactive terminal is required. Use --check to validate configuration.");
     }
-    let state_path = options.state.unwrap_or(state::default_path()?);
+    #[cfg(unix)]
+    return shared::attach(workspace, settings, options.no_mouse);
+    #[cfg(not(unix))]
+    local_terminal(create_app(&settings, workspace)?, options.no_mouse)
+}
+
+fn create_app(settings: &Settings, workspace: PathBuf) -> Result<App> {
+    load_app(settings, workspace, true)
+}
+
+/// A one-shot agent probe already has a verified worktree listing. It needs
+/// device discovery but no background picker scan or launch file watcher.
+fn load_app(settings: &Settings, workspace: PathBuf, interactive: bool) -> Result<App> {
+    let (launch, tool) = settings.catalog(&workspace)?;
+    let path = launch.path.clone();
+    let state_path = match &settings.state {
+        Some(path) => path.clone(),
+        None => state::default_path()?,
+    };
     let (saved, persistence_enabled, status) = match state::load(&state_path) {
         Ok(saved) => (saved, true, "Choose a device to continue.".into()),
         Err(error) => (
@@ -414,17 +571,28 @@ fn main() -> Result<()> {
             format!("{error:#}. Favorites will not be saved until this file is repaired."),
         ),
     };
-    let ownit = !options.no_project_helpers && has_ownit_helpers(&workspace);
-    let refresh_interval = Duration::from_secs(options.refresh_interval);
+    let ownit = !settings.no_project_helpers && has_ownit_helpers(&workspace);
+    let refresh_interval = Duration::from_secs(settings.refresh_interval);
     let discovery = Discovery::start(tool.clone(), refresh_interval);
     let mut app = App {
-        worktrees: Some(worktree_picker::Worktrees::new(
-            workspace.clone(),
-            path.clone(),
-            options.flutter,
-            options.fvm,
-            !options.no_project_helpers,
-        )),
+        #[cfg(unix)]
+        detach: false,
+        #[cfg(unix)]
+        terminal_output: Vec::new(),
+        initial_scan: true,
+        discovery_error: None,
+        custom_run: None,
+        worktrees: interactive.then(|| {
+            worktree_picker::Worktrees::new(
+                workspace.clone(),
+                path.clone(),
+                settings.flutter.clone(),
+                settings.launch.is_some(),
+                settings.fvm,
+                !settings.no_project_helpers,
+            )
+        }),
+        pending_worktree_launch: None,
         refresh_interval,
         selection: None,
         clipboard: clipboard::Clipboard::default(),
@@ -434,7 +602,11 @@ fn main() -> Result<()> {
         action_scroll_drag: false,
         top_focus: None,
         toolbar_offset: 0,
-        config_reloader: Some(ConfigReloader::new(path, workspace.clone())?),
+        config_reloader: interactive
+            .then(|| {
+                ConfigReloader::for_project(path, workspace.clone(), !project::is_builtin(&launch))
+            })
+            .transpose()?,
         reload_generation: 0,
         manual_reload_pending: None,
         reload_input_drain_pending: false,
@@ -448,6 +620,8 @@ fn main() -> Result<()> {
         persistence_enabled,
         discovered: vec![],
         devices: vec![],
+        platforms: Default::default(),
+        show_incompatible: false,
         device_index: 0,
         config_index: 0,
         show_unavailable: false,
@@ -457,12 +631,12 @@ fn main() -> Result<()> {
         device_list_offset: 0,
         config_list_offset: 0,
         selected_device: None,
-        multi: options.multi,
+        multi: settings.multi,
         marked_devices: vec![],
         page: Page::Devices,
         search: None,
         searching: false,
-        busy: false,
+        busy: true,
         status,
         ownit,
         runs: vec![],
@@ -474,7 +648,6 @@ fn main() -> Result<()> {
         pending_export: None,
         last_operation: None,
         last_log: None,
-        #[cfg(unix)]
         last_session: None,
         last_log_source: None,
         last_log_max_columns: 1,
@@ -489,210 +662,192 @@ fn main() -> Result<()> {
     };
     app.merge();
     app.advance_availability();
-    if app.launch.entries.is_empty()
-        || (app.availability_counts().2 == 0
-            && !app
-                .availability_view
-                .borrow()
-                .assessments
-                .values()
-                .any(|assessment| assessment.reasons.is_empty()))
+    if !project::is_builtin(&app.launch)
+        && (app.launch.entries.is_empty()
+            || (app.availability_counts().2 == 0
+                && !app
+                    .availability_view
+                    .borrow()
+                    .assessments
+                    .values()
+                    .any(|assessment| assessment.reasons.is_empty())))
     {
         app.open_diagnostics_picker();
     }
-    let mut startup_assessment = app.availability_counts().2 != 0;
+    Ok(app)
+}
+
+fn shutdown_signal() -> Result<Arc<AtomicBool>> {
     let quit = Arc::new(AtomicBool::new(false));
     let signal_quit = quit.clone();
     ctrlc::set_handler(move || signal_quit.store(true, Ordering::Relaxed))?;
-    let restore_terminal = RestoreTerminal;
+    Ok(quit)
+}
+
+fn init_terminal(no_mouse: bool) -> Result<(RestoreTerminal, ratatui::DefaultTerminal)> {
+    let restore = RestoreTerminal;
     crossterm::style::force_color_output(true);
-    let mut terminal = ratatui::try_init()?;
-    #[cfg(unix)]
-    let mut shared = match shared::Server::bind(&workspace) {
-        Ok(server) => Some(server),
-        Err(error) => {
-            app.status = format!("Shared sessions unavailable: {error:#}");
-            None
-        }
-    };
-    // ratatui's panic hook restores raw mode and the alternate screen.
-    let result = (|| -> Result<()> {
-        execute!(std::io::stdout(), EnableBracketedPaste, DisableLineWrap)?;
-        if !options.no_mouse {
-            execute!(std::io::stdout(), EnableMouseCapture)?;
-            // Track button clicks, wheel and button drags, not every hover.
-            execute!(
-                std::io::stdout(),
-                crossterm::style::Print("\x1b[?1003l\x1b[?1002h")
-            )?;
-        }
-        let frame_interval = Duration::from_millis(33);
-        let mut redraw = true;
-        let mut previous_size = terminal.size()?;
-        let mut previous_animations = None;
-        while !quit.load(Ordering::Relaxed) {
-            let frame_started = Instant::now();
-            if !terminal_input::connected()? {
-                break;
-            }
-            let update = app.tick()?;
-            redraw |= update.redraw;
-            if startup_assessment && app.availability_counts().2 == 0 {
-                startup_assessment = false;
-                if app.page == Page::Devices
-                    && app.selected_device.is_none()
-                    && !app
-                        .availability_view
-                        .borrow()
-                        .assessments
-                        .values()
-                        .any(|assessment| assessment.reasons.is_empty())
-                {
-                    app.open_diagnostics_picker();
-                    redraw = true;
-                }
-            }
-            let area = terminal.size()?;
-            #[cfg(unix)]
-            if let Some(server) = &mut shared {
-                server.accept();
-                server.service(|request| {
-                    app.handle_shared(request, &server.instance, area, &mut redraw)
-                });
-            }
-            if area != previous_size {
-                app.selection = None;
-            }
-            redraw |= area != previous_size;
-            previous_size = area;
-            for run in &mut app.runs {
-                run.prepare(area.height.saturating_sub(9).max(1));
-                if let Some(session) = &mut run.session {
-                    session.resize(
-                        area.height.saturating_sub(9).max(1),
-                        area.width.saturating_sub(3).max(1),
-                    )?;
-                }
-            }
-            let animations = app.active_session().map(|session| {
-                (
-                    session.animations.state(),
-                    session.animations.connection_error(),
-                )
-            });
-            redraw |= animations != previous_animations;
-            previous_animations = animations;
-            // Input wakes poll immediately; quiet background workers only need
-            // a bounded check. Keep the normal frame rate while output changes.
-            let wait_interval = if redraw || update.output_received {
-                frame_interval
-            } else {
-                Duration::from_millis(100)
-            };
-            if redraw {
-                app.prepare_last_log(area.height.saturating_sub(9).max(1));
-                ui::update_picker_viewport(
-                    &mut app,
-                    ratatui::layout::Rect::new(0, 0, area.width, area.height),
-                );
-                ui::update_top_viewport(
-                    &mut app,
-                    ratatui::layout::Rect::new(0, 0, area.width, area.height),
-                );
-                if app.actions_open {
-                    ui::update_action_viewport(
-                        &mut app,
-                        ratatui::layout::Rect::new(0, 0, area.width, area.height),
-                    );
-                }
-                terminal.draw(|frame| app.draw(frame))?;
-                redraw = false;
-            }
-            let mut exit_requested = false;
-            let mut input_started = None;
-            for input_index in 0..128 {
-                if !terminal_input::connected()? {
-                    exit_requested = true;
-                    break;
-                }
-                let timeout = if input_index == 0 {
-                    wait_interval.saturating_sub(frame_started.elapsed())
-                } else {
-                    Duration::from_millis(1)
-                };
-                // The tty backend needs a positive timeout to inspect its
-                // parser. Waiting here avoids a separate idle polling sleep.
-                if !event::poll(timeout.max(Duration::from_millis(1)))? {
-                    // Only an observed idle queue re-arms Run after reload.
-                    // Reaching either input budget leaves queued intent blocked.
-                    redraw |= app.input_queue_idle();
-                    break;
-                }
-                // The input budget measures ready-event work, excluding the
-                // blocking wait for the first event. Drain bursts together.
-                let input_started = input_started.get_or_insert_with(Instant::now);
-                match event::read()? {
-                    Event::Key(key) if key.kind != KeyEventKind::Release => {
-                        redraw = true;
-                        if app.key(key, terminal.size()?.width, terminal.size()?.height)? {
-                            exit_requested = true;
-                            break;
-                        }
-                    }
-                    Event::Paste(text) => {
-                        redraw = true;
-                        app.paste(&text);
-                    }
-                    Event::Mouse(event)
-                        if !options.no_mouse && event.kind != MouseEventKind::Moved =>
-                    {
-                        redraw = true;
-                        let area = terminal.size()?;
-                        if app.mouse(
-                            event,
-                            ratatui::layout::Rect::new(0, 0, area.width, area.height),
-                        )? {
-                            exit_requested = true;
-                            break;
-                        }
-                    }
-                    Event::Resize(width, height) => {
-                        app.batch_report_event(&Event::Resize(width, height));
-                        redraw = true;
-                    }
-                    _ => {}
-                }
-                if input_started.elapsed() >= Duration::from_millis(5) {
-                    break;
-                }
-            }
-            if exit_requested {
-                break;
-            }
-            // Ready input must never bypass the frame limit (e.g. mouse floods).
-            if let Some(remaining) = frame_interval.checked_sub(frame_started.elapsed()) {
-                std::thread::sleep(remaining);
-            }
-        }
-        Ok(())
-    })();
-    // Stop owned children before restoring the user's terminal, even on errors.
-    app.runs.clear();
-    #[cfg(unix)]
-    drop(shared);
-    app.review.take();
-    let final_export = app.shutdown_export();
-    let disconnected = !terminal_input::connected().unwrap_or(false);
-    if disconnected {
-        let _ = terminal_input::detach_output();
+    let terminal = ratatui::try_init()?;
+    execute!(std::io::stdout(), EnableBracketedPaste, DisableLineWrap)?;
+    if !no_mouse {
+        execute!(
+            std::io::stdout(),
+            EnableMouseCapture,
+            crossterm::style::Print("\x1b[?1003l\x1b[?1002h")
+        )?;
     }
-    drop(restore_terminal);
-    if !disconnected && let Some(message) = final_export {
+    Ok((restore, terminal))
+}
+
+#[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
+struct Input {
+    cols: u16,
+    rows: u16,
+    remote: bool,
+    events: Vec<Event>,
+    idle: bool,
+}
+
+impl Input {
+    fn read(wait: Duration, no_mouse: bool) -> Result<Self> {
+        let mut events = Vec::new();
+        let mut idle = false;
+        let mut started = None;
+        for i in 0..128 {
+            let timeout = if i == 0 {
+                wait
+            } else {
+                Duration::from_millis(1)
+            };
+            if !event::poll(timeout.max(Duration::from_millis(1)))? {
+                idle = true;
+                break;
+            }
+            let started = started.get_or_insert_with(Instant::now);
+            let event = event::read()?;
+            match &event {
+                Event::Key(key) if key.kind == KeyEventKind::Release => (),
+                Event::Mouse(mouse) if no_mouse || mouse.kind == MouseEventKind::Moved => (),
+                _ => events.push(event),
+            }
+            if started.elapsed() >= Duration::from_millis(5) {
+                break;
+            }
+        }
+        let (cols, rows) = crossterm::terminal::size()?;
+        Ok(Self {
+            cols,
+            rows,
+            remote: std::env::var_os("SSH_CONNECTION").is_some()
+                || std::env::var_os("SSH_TTY").is_some(),
+            events,
+            idle,
+        })
+    }
+
+    fn area(&self) -> ratatui::layout::Rect {
+        ratatui::layout::Rect::new(0, 0, self.cols, self.rows)
+    }
+}
+
+impl App {
+    fn interact(&mut self, input: Input, redraw: &mut bool) -> Result<bool> {
+        self.clipboard.remote = input.remote;
+        let area = input.area();
+        for event in input.events {
+            *redraw = true;
+            match event {
+                Event::Key(key) => {
+                    if self.key(key, area.width, area.height)? {
+                        return Ok(true);
+                    }
+                }
+                Event::Paste(text) => self.paste(&text),
+                Event::Mouse(mouse) => {
+                    if self.mouse(mouse, area)? {
+                        return Ok(true);
+                    }
+                }
+                Event::Resize(..) => {
+                    self.batch_report_event(&event);
+                }
+                _ => (),
+            }
+        }
+        if input.idle {
+            *redraw |= self.input_queue_idle();
+        }
+        Ok(false)
+    }
+
+    fn advance(&mut self, area: ratatui::layout::Size, startup: &mut bool) -> Result<Update> {
+        let mut update = self.tick()?;
+        if *startup && self.availability_counts().2 == 0 {
+            *startup = false;
+            if self.page == Page::Devices
+                && self.selected_device.is_none()
+                && !project::is_builtin(&self.launch)
+                && !self
+                    .availability_view
+                    .borrow()
+                    .assessments
+                    .values()
+                    .any(|a| a.reasons.is_empty())
+            {
+                self.open_diagnostics_picker();
+                update.redraw = true;
+            }
+        }
+        update.redraw |= self.advance_worktrees(area);
+        Ok(update)
+    }
+
+    fn render(&mut self, frame: &mut ratatui::Frame<'_>) {
+        let area = frame.area();
+        let viewport = ui::console_content_area(area);
+        for run in &mut self.runs {
+            run.prepare(viewport.height);
+            if area.width >= 34
+                && area.height >= 12
+                && let Some(session) = &mut run.session
+                && let Err(error) = session.resize(viewport.height, viewport.width)
+            {
+                self.status = format!("Could not resize the Flutter console: {error}");
+            }
+        }
+        self.prepare_last_log(viewport.height);
+        ui::update_picker_viewport(self, area);
+        ui::update_top_viewport(self, area);
+        if self.actions_open {
+            ui::update_action_viewport(self, area);
+        }
+        self.draw(frame);
+    }
+}
+
+#[cfg(not(unix))]
+fn local_terminal(mut app: App, no_mouse: bool) -> Result<()> {
+    let quit = shutdown_signal()?;
+    let (_restore, mut terminal) = init_terminal(no_mouse)?;
+    let mut startup = app.availability_counts().2 != 0;
+    while !quit.load(Ordering::Relaxed) && terminal_input::connected()? {
+        let started = Instant::now();
+        app.advance(terminal.size()?, &mut startup)?;
+        terminal.draw(|frame| app.render(frame))?;
+        let input = Input::read(
+            Duration::from_millis(33).saturating_sub(started.elapsed()),
+            no_mouse,
+        )?;
+        if app.interact(input, &mut false)? {
+            break;
+        }
+    }
+    app.runs.clear();
+    app.review.take();
+    if let Some(message) = app.shutdown_export() {
         eprintln!("{message}");
     }
-    // A hangup can race with drawing/resizing and produce an I/O error after
-    // the health check. It is still a normal terminal-loss shutdown.
-    if disconnected { Ok(()) } else { result }
+    Ok(())
 }
 
 impl App {
@@ -828,8 +983,9 @@ impl App {
         if !self.reviewing() {
             if self.showing_operation_details() {
                 ui::draw_content(frame, self);
+                let area = ui::review_area(frame.area());
                 if let Some(view) = &mut self.review {
-                    view.render_with_focus(frame, ui::review_area(frame.area()), false);
+                    view.render_with_focus(frame, area, false);
                 }
                 ui::draw_overlays(frame, self);
             } else {
@@ -915,9 +1071,13 @@ impl App {
         // allocating the review screen, even when preflight later rejects it.
         self.selection = None;
         self.dragging_scrollbar = None;
+        Some((source, self.capture_screen()?))
+    }
+
+    fn capture_screen(&self) -> Option<Result<vt100::Screen, console_snapshot::SnapshotError>> {
         // This must precede the Screen clone: retained rows keep historical
         // widths, and an inactive primary grid can retain history in alt mode.
-        let captured = match self.page {
+        match self.page {
             Page::Console => self.runs.get(self.active_run).and_then(|run| {
                 run.screen().map(|screen| {
                     (
@@ -949,8 +1109,7 @@ impl App {
                 screen, history, columns,
             )
             .map(|_| screen.clone())
-        });
-        Some((source, captured?))
+        })
     }
 
     fn capture_review(&mut self, refresh: bool) {
@@ -1324,6 +1483,9 @@ impl App {
         {
             if let Some(index) = self.marked_devices.iter().position(|d| d.id == device.id) {
                 self.marked_devices.remove(index);
+            } else if let Some(platform) = self.platforms.incompatible(&device) {
+                self.status = format!("This Flutter project does not support {platform}.");
+                return;
             } else if self.marked_devices.len() < runs::MAX_RUNS {
                 self.marked_devices.push(device);
             } else {
@@ -1350,6 +1512,7 @@ impl App {
             self.top_focus = None;
             self.toolbar_offset = 0;
             self.page = Page::Console;
+            self.diagnostics_open = false;
             self.actions_open = false;
             self.help = false;
             self.search = None;
@@ -1440,10 +1603,7 @@ impl App {
             self.close_review();
         }
         self.last_log = None;
-        #[cfg(unix)]
-        {
-            self.last_session = None;
-        }
+        self.last_session = None;
         self.last_log_source = None;
         self.last_log_max_columns = 1;
         self.last_log_offset = 0;
@@ -1488,6 +1648,7 @@ impl App {
             self.diagnostics_offset = 0;
             return;
         }
+        let source_index = entry.source_index;
         let Some(config) = entry
             .configuration
             .and_then(|i| self.launch.configurations.get(i))
@@ -1496,6 +1657,21 @@ impl App {
             return;
         };
         let devices: Vec<_> = self.targets().into_iter().cloned().collect();
+        if let Some(worktrees) = &mut self.worktrees {
+            self.pending_worktree_launch = Some(PendingWorktreeLaunch {
+                catalog: self.launch.clone(),
+                source_index,
+                devices,
+                flavor: assessment
+                    .plans
+                    .first()
+                    .and_then(|plan| plan.flavor())
+                    .map(str::to_owned),
+            });
+            self.top_focus = None;
+            worktrees.open_for_launch(&self.launch.workspace, &config.name);
+            return;
+        }
         if let Err(error) = self.launch_runs(config, devices, assessment.plans, (cols, rows), false)
         {
             self.status = error.to_string();
@@ -1507,9 +1683,52 @@ impl App {
         config: flimru::config::LaunchConfig,
         devices: Vec<Device>,
         plans: Vec<flimru::tool::RunCommand>,
-        (cols, rows): (u16, u16),
+        size: (u16, u16),
         shared: bool,
     ) -> Result<runs::RunId> {
+        self.launch_on_checkout(
+            config,
+            devices,
+            plans,
+            size,
+            LaunchIntent {
+                shared,
+                remember: true,
+            },
+        )
+    }
+
+    fn launch_custom(
+        &mut self,
+        config: flimru::config::LaunchConfig,
+        devices: Vec<Device>,
+        plans: Vec<flimru::tool::RunCommand>,
+        size: (u16, u16),
+        shared: bool,
+    ) -> Result<runs::RunId> {
+        self.launch_on_checkout(
+            config,
+            devices,
+            plans,
+            size,
+            LaunchIntent {
+                shared,
+                remember: false,
+            },
+        )
+    }
+
+    fn launch_on_checkout(
+        &mut self,
+        config: flimru::config::LaunchConfig,
+        devices: Vec<Device>,
+        plans: Vec<flimru::tool::RunCommand>,
+        size: (u16, u16),
+        intent: LaunchIntent,
+    ) -> Result<runs::RunId> {
+        if project::is_builtin(&self.launch) && self.refresh_catalog()? {
+            bail!("The launch catalog changed. Review the current options and choose Run again.");
+        }
         let checkout = self.active_checkout();
         let workspace = self.launch.workspace.clone();
         if let Some(worktrees) = &self.worktrees
@@ -1526,8 +1745,28 @@ impl App {
                 .as_ref()
                 .context("The Git checkout needs to be selected again. Refresh worktrees.")?
                 .verify(&checkout.root)?;
-            ensure_sibling_launch(checkout, &worktrees.rows, &config, self.reload_error)?;
+            ensure_sibling_launch(
+                checkout,
+                &worktrees.rows,
+                &config,
+                self.reload_error,
+                project::is_builtin(&self.launch),
+            )?;
         }
+        let source = launch_source(&workspace, checkout, &config);
+        self.spawn_runs(config, devices, plans, source, size, intent)
+    }
+
+    fn spawn_runs(
+        &mut self,
+        config: flimru::config::LaunchConfig,
+        devices: Vec<Device>,
+        plans: Vec<flimru::tool::RunCommand>,
+        launch_source: runs::LaunchSource,
+        (cols, rows): (u16, u16),
+        LaunchIntent { shared, remember }: LaunchIntent,
+    ) -> Result<runs::RunId> {
+        let workspace = &launch_source.workspace;
         let running = self.running_count();
         if running + devices.len() > runs::MAX_RUNS {
             bail!(
@@ -1535,9 +1774,14 @@ impl App {
                 runs::MAX_RUNS - running
             );
         }
-        for device in &devices {
+        if let Some(trees) = &self.worktrees
+            && workspace == trees.origin()
+        {
+            trees.verify_origin()?;
+        }
+        for (device, plan) in devices.iter().zip(&plans) {
             if config.needs_device()
-                && let Some(source) = self.running_in_another_worktree(&device.id)
+                && let Some(source) = self.running_in_another_worktree(&device.id, workspace)
             {
                 bail!(
                     "{} is in use by {} in this window. Stop that run or choose another device.",
@@ -1550,11 +1794,11 @@ impl App {
                 .iter()
                 .filter(|run| run.session.is_some() && run.device.id == device.id)
             {
-                if run.config == config.name
+                if (run.config == config.name || run.duplicates_one_off(plan, !remember))
                     && run
                         .launch_source
                         .as_ref()
-                        .is_none_or(|source| source.workspace == workspace)
+                        .is_none_or(|source| &source.workspace == workspace)
                 {
                     bail!(
                         "Already running: {} on {}. Choose another device or configuration.",
@@ -1564,36 +1808,27 @@ impl App {
                 }
             }
         }
-        let launch_source = runs::LaunchSource {
-            workspace: workspace.clone(),
-            checkout: checkout.map(|entry| entry.root.clone()),
-            cwd: config.cwd.clone(),
-            label: checkout.map(|entry| worktree_picker::display_text(&entry.name)),
-        };
+        let viewport = ui::console_content_area(ratatui::layout::Rect::new(0, 0, cols, rows));
         // Availability and launch share this all-target preflight and its plans.
         let mut next_runs = Vec::with_capacity(devices.len());
         for (device, plan) in devices.into_iter().zip(plans) {
-            let mut run =
-                match Session::start(&plan, rows.saturating_sub(9), cols.saturating_sub(3)) {
-                    Ok(mut session) => {
-                        if config.is_test() {
-                            session.animations = flimru::animation::AnimationControl::new(false);
-                        }
-                        runs::Run::running(
-                            device,
-                            config.name.clone(),
-                            session,
-                            plan.hot_capabilities,
-                        )
+            let mut run = match Session::start(&plan, viewport.height, viewport.width) {
+                Ok(mut session) => {
+                    if config.is_test() {
+                        session.animations = flimru::animation::AnimationControl::new(false);
                     }
-                    Err(error) => runs::Run::failed(
-                        device,
-                        config.name.clone(),
-                        format!("{error:#}"),
-                        rows.saturating_sub(9),
-                        cols.saturating_sub(3),
-                    ),
-                };
+                    runs::Run::running(device, config.name.clone(), session, plan.hot_capabilities)
+                }
+                Err(error) => runs::Run::failed(
+                    device,
+                    config.name.clone(),
+                    format!("{error:#}"),
+                    viewport.height,
+                    viewport.width,
+                ),
+            };
+            run.record_plan(&plan, !remember);
+            run.flavor = plan.flavor().map(str::to_owned);
             run.launch_source = Some(launch_source.clone());
             run.uses_device = config.needs_device();
             next_runs.push(run);
@@ -1627,25 +1862,27 @@ impl App {
         self.runs.extend(next_runs);
         self.retain_consoles = (!shared && self.multi) || running > 0;
         self.last_log.take();
-        #[cfg(unix)]
-        {
-            self.last_session = None;
-        }
+        self.last_session = None;
         self.last_log_source = None;
         self.last_log_max_columns = 1;
         self.last_log_scrollback = 0;
         self.last_log_offset = 0;
-        if let Some(worktrees) = &mut self.worktrees
-            && workspace != worktrees.origin()
-        {
-            worktrees.remember(workspace, added_device, config.name.clone());
-        } else {
-            self.saved.last_device = Some(added_device);
-            self.saved.last_config = Some(config.name.clone());
+        // A one-off configuration is intentionally absent from the picker.
+        // Leave both persisted and worktree-local selections intact.
+        self.status = format!("{} session(s) running.", self.running_count());
+        if remember {
+            if let Some(worktrees) = &mut self.worktrees
+                && workspace != worktrees.origin()
+            {
+                worktrees.remember(workspace.clone(), added_device, config.name.clone());
+            } else {
+                self.update_saved(|saved| {
+                    saved.last_device = Some(added_device.clone());
+                    saved.last_config = Some(config.name.clone());
+                });
+            }
         }
         self.active_config = config.name;
-        self.save();
-        self.status = format!("{} session(s) running.", self.running_count());
         self.switch_run(first_new);
         Ok(first_id)
     }
@@ -1662,12 +1899,16 @@ impl App {
             .is_some_and(|worktrees| worktrees.rows.len() > 1)
     }
 
-    fn running_in_another_worktree(&self, device: &str) -> Option<&runs::LaunchSource> {
+    fn running_in_another_worktree(
+        &self,
+        device: &str,
+        workspace: &Path,
+    ) -> Option<&runs::LaunchSource> {
         self.runs.iter().find_map(|run| {
             if run.session.is_some() && run.uses_device && run.device.id == device {
                 run.launch_source
                     .as_ref()
-                    .filter(|source| source.workspace != self.launch.workspace)
+                    .filter(|source| source.workspace != workspace)
             } else {
                 None
             }
@@ -1689,6 +1930,7 @@ impl App {
             return;
         }
         if let Some(worktrees) = &mut self.worktrees {
+            self.pending_worktree_launch = None;
             worktrees.open(&self.launch.workspace);
         }
     }
@@ -1705,6 +1947,11 @@ impl App {
     }
 
     fn recent_config(&self) -> Option<&str> {
+        // A remembered VS Code name (including "Release") should never
+        // choose an optimized build for a project using the defaults.
+        if project::is_builtin(&self.launch) {
+            return None;
+        }
         if let Some(worktrees) = &self.worktrees
             && self.launch.workspace != worktrees.origin()
         {
@@ -1716,19 +1963,12 @@ impl App {
     }
 
     fn saved_worktree_label(&self) -> Option<&str> {
-        #[cfg(unix)]
-        {
-            self.last_session
-                .as_ref()?
-                .launch_source
-                .as_ref()?
-                .label
-                .as_deref()
-        }
-        #[cfg(not(unix))]
-        {
-            None
-        }
+        self.last_session
+            .as_ref()?
+            .launch_source
+            .as_ref()?
+            .label
+            .as_deref()
     }
 
     fn saved_launch_workspace(&self, id: runs::RunId) -> Option<PathBuf> {
@@ -1746,17 +1986,44 @@ impl App {
         }
     }
 
-    fn advance_worktrees(&mut self) -> bool {
+    fn advance_worktrees(&mut self, area: ratatui::layout::Size) -> bool {
         let Some(worktrees) = &mut self.worktrees else {
             return false;
         };
-        let (changed, prepared) = worktrees.poll(&self.launch.workspace);
-        let Some(prepared) = prepared else {
-            return changed;
+        if self.quit_confirmation {
+            return false;
+        }
+        let prepared = match worktrees.poll(&self.launch.workspace) {
+            worktree_picker::Poll::Idle => return false,
+            worktree_picker::Poll::Updated => return true,
+            worktree_picker::Poll::OutsideGit => None,
+            worktree_picker::Poll::Prepared(prepared) => Some(*prepared),
         };
-        let reloader = match ConfigReloader::new(
+        if let Some(pending) = self.pending_worktree_launch.take() {
+            let outside_git = prepared.is_none();
+            let result = self.finish_worktree_launch(&pending, prepared, (area.width, area.height));
+            if let Some(worktrees) = &mut self.worktrees {
+                match result {
+                    Ok(_) => worktrees.close(),
+                    Err(error) if !outside_git => {
+                        worktrees.set_error(format!("{error:#}"));
+                        self.pending_worktree_launch = Some(pending);
+                    }
+                    Err(error) => {
+                        worktrees.close();
+                        self.status = format!("{error:#}");
+                    }
+                }
+            }
+            return true;
+        }
+        let Some(prepared) = prepared else {
+            return true;
+        };
+        let reloader = match ConfigReloader::for_project(
             prepared.launch.path.clone(),
             prepared.launch.workspace.clone(),
+            !project::is_builtin(&prepared.launch),
         ) {
             Ok(reloader) => reloader,
             Err(error) => {
@@ -1766,20 +2033,39 @@ impl App {
         };
         worktrees.active_identity = Some(prepared.identity);
         worktrees.close();
+        self.switch_catalog(
+            Arc::new(prepared.launch),
+            prepared.tool,
+            prepared.ownit,
+            Some(reloader),
+        );
+        true
+    }
+
+    fn switch_catalog(
+        &mut self,
+        launch: Arc<LaunchFile>,
+        tool: FlutterTool,
+        ownit: bool,
+        reloader: Option<ConfigReloader>,
+    ) {
         self.retain_consoles |= !self.runs.is_empty();
         self.back();
-        self.launch = Arc::new(prepared.launch);
-        self.tool = prepared.tool;
-        self.ownit = prepared.ownit;
-        self.config_reloader = Some(reloader);
+        self.launch = launch;
+        self.tool = tool;
+        self.ownit = ownit;
+        self.config_reloader = reloader;
         self.reload_generation = 0;
         self.manual_reload_pending = None;
         self.reload_input_drain_pending = true;
         self.reload_error = None;
         self.availability_view = Default::default();
+        self.initial_scan = true;
+        self.discovery_error = None;
         self.discovery = Discovery::start(self.tool.clone(), self.refresh_interval);
         self.discovered.clear();
         self.devices.clear();
+        self.show_incompatible = false;
         self.marked_devices.clear();
         self.device_index = 0;
         self.config_index = 0;
@@ -1788,7 +2074,72 @@ impl App {
         self.busy = true;
         self.status = "Choose a device for this worktree.".into();
         self.merge();
-        true
+    }
+
+    fn finish_worktree_launch(
+        &mut self,
+        pending: &PendingWorktreeLaunch,
+        prepared: Option<worktree_picker::Prepared>,
+        size: (u16, u16),
+    ) -> Result<runs::RunId> {
+        if let Some(message) = self.reload_run_guard() {
+            bail!("{message}");
+        }
+        let Some(prepared) = prepared else {
+            // Discovery confirmed the workspace is outside Git.
+            let (config, plans) = pending.prepare(&self.launch, &self.tool, self.ownit)?;
+            return self.launch_on_checkout(
+                config,
+                pending.devices.clone(),
+                plans,
+                size,
+                LaunchIntent {
+                    shared: false,
+                    remember: !pending.custom(),
+                },
+            );
+        };
+        let (config, plans) = pending.prepare(&prepared.launch, &prepared.tool, prepared.ownit)?;
+        let worktrees = self
+            .worktrees
+            .as_ref()
+            .context("Worktrees are unavailable.")?;
+        if prepared.checkout.workspace != worktrees.origin() {
+            ensure_sibling_launch(
+                &prepared.checkout,
+                &worktrees.rows,
+                &config,
+                None,
+                project::is_builtin(&prepared.launch),
+            )?;
+        } else {
+            validate_launch_paths(&prepared.checkout, &worktrees.rows, &config)?;
+        }
+        let current = project::load(
+            &prepared.launch.path,
+            &prepared.launch.workspace,
+            !project::is_builtin(&prepared.launch),
+        )?;
+        if current != prepared.launch {
+            bail!("Launch configurations changed. Reload and select a configuration again.");
+        }
+        prepared.identity.verify(&prepared.checkout.root)?;
+        let source = launch_source(
+            &prepared.checkout.workspace,
+            Some(&prepared.checkout),
+            &config,
+        );
+        self.spawn_runs(
+            config,
+            pending.devices.clone(),
+            plans,
+            source,
+            size,
+            LaunchIntent {
+                shared: false,
+                remember: !pending.custom(),
+            },
+        )
     }
 
     fn pinned(&self) -> Vec<String> {
@@ -1855,7 +2206,11 @@ impl App {
         // observed while the worker was still pending.
         self.reload_input_drain_pending = true;
         if self.config_reloader.is_none() {
-            match ConfigReloader::new(self.launch.path.clone(), self.launch.workspace.clone()) {
+            match ConfigReloader::for_project(
+                self.launch.path.clone(),
+                self.launch.workspace.clone(),
+                !project::is_builtin(&self.launch),
+            ) {
                 Ok(reloader) => self.config_reloader = Some(reloader),
                 Err(_) => {
                     self.reload_error = Some(ReloadError::ReadFailed);
@@ -1871,6 +2226,45 @@ impl App {
             self.manual_reload_pending = Some(generation);
             self.status = "Reloading launch configurations…".into();
         }
+    }
+
+    /// An agent can create launch.json and immediately ask for targets. A
+    /// start from the fallback picker must also recheck before using a row.
+    fn refresh_catalog(&mut self) -> Result<bool> {
+        let launch = project::load(
+            &self.launch.path,
+            &self.launch.workspace,
+            !project::is_builtin(&self.launch),
+        );
+        if launch.as_ref().is_ok_and(|new| new == self.launch.as_ref())
+            && self.reload_error.is_none()
+        {
+            return Ok(false);
+        }
+        let error = launch.as_ref().err().copied();
+        // Fence any older observation before replacing the catalog. Restart
+        // the watcher in strict mode once the project supplies a file.
+        let strict =
+            !project::is_builtin(&self.launch) || !project::launch_missing(&self.launch.workspace);
+        let watcher = ConfigReloader::for_project(
+            self.launch.path.clone(),
+            self.launch.workspace.clone(),
+            strict,
+        )?;
+        self.config_reloader = Some(watcher);
+        self.reload_generation = 0;
+        if self.manual_reload_pending.take().is_some() {
+            self.reload_input_drain_pending = true;
+        }
+        let changed = self.apply_config_reload(ReloadResult {
+            generation: 0,
+            source: ReloadSource::Automatic,
+            result: launch,
+        });
+        if let Some(error) = error {
+            bail!("{error} Check {}", self.launch.path.display());
+        }
+        Ok(changed)
     }
 
     fn advance_config_reload(&mut self) -> bool {
@@ -1910,8 +2304,17 @@ impl App {
                 if !manual && previous_error.is_none() && self.launch.as_ref() == &launch {
                     return false;
                 }
-                let source =
-                    preserve_config_source(&self.launch, &launch, self.selected_config_source());
+                let source = if project::is_builtin(&launch)
+                    && (self.launch.entries.is_empty() || !project::is_builtin(&self.launch))
+                {
+                    self.show_unavailable = true;
+                    launch.entries.first().map(|entry| entry.source_index)
+                } else {
+                    if project::is_builtin(&self.launch) && !project::is_builtin(&launch) {
+                        self.show_unavailable = false;
+                    }
+                    preserve_config_source(&self.launch, &launch, self.selected_config_source())
+                };
                 self.launch = Arc::new(launch);
                 self.set_config_source_selection(source);
                 self.merge();
@@ -1924,6 +2327,19 @@ impl App {
     }
 
     fn merge(&mut self) {
+        self.merge_with_platforms(platforms::Catalog::detect(&self.launch));
+    }
+
+    fn refresh_platforms(&mut self) -> bool {
+        let current = platforms::Catalog::detect(&self.launch);
+        if current == *self.platforms {
+            return false;
+        }
+        self.merge_with_platforms(current);
+        true
+    }
+
+    fn merge_with_platforms(&mut self, platforms: platforms::Catalog) {
         let config_source = self.selected_config_source();
         let selected = self
             .selected_device
@@ -1935,14 +2351,29 @@ impl App {
                     .map(|d| d.id.clone())
             })
             .or_else(|| self.recent_device().map(str::to_owned));
+        if platforms != *self.platforms {
+            self.platforms = Arc::new(platforms);
+            // Platform folders can change independently of launch.json.
+            self.availability_view.get_mut().catalog = None;
+        }
+        let previous = std::mem::take(&mut self.devices);
         self.devices = merge_devices(&self.discovered, &self.saved.favorites, &self.pinned());
         for device in &mut self.devices {
+            if !device.available
+                && let Some(known) = previous.iter().find(|d| d.id == device.id)
+            {
+                device.modes = known.modes;
+                if device.platform == "custom" {
+                    device.platform.clone_from(&known.platform);
+                }
+            }
             if !device.available
                 && !device.favorite
                 && let Some(marked) = self.marked_devices.iter().find(|d| d.id == device.id)
             {
                 device.name = marked.name.clone();
                 device.platform = marked.platform.clone();
+                device.modes = marked.modes;
             }
             if device.id == "mac-designed-for-ipad" {
                 device.name = "My Mac (Designed for iPad)".into();
@@ -1962,6 +2393,15 @@ impl App {
             if let Some(updated) = self.devices.iter().find(|d| d.id == marked.id) {
                 *marked = updated.clone();
             }
+        }
+        if self
+            .marked_devices
+            .iter()
+            .any(|d| self.platforms.incompatible(d).is_some())
+        {
+            // Never silently run a subset of a previously selected batch.
+            self.marked_devices.clear();
+            self.status = "Project platforms changed. Select the devices again.".into();
         }
         let visible = self.visible_devices();
         self.device_index = selected
@@ -2004,10 +2444,33 @@ impl App {
         }
     }
 
+    fn incompatible_count(&self) -> usize {
+        self.devices
+            .iter()
+            .filter(|d| self.platforms.incompatible(d).is_some())
+            .count()
+    }
+
+    fn show_incompatible_devices(&mut self, show: bool) {
+        if self.show_incompatible == show {
+            return;
+        }
+        let selection = self
+            .visible_devices()
+            .get(self.device_index)
+            .map(|d| d.id.clone());
+        self.show_incompatible = show;
+        self.device_index = selection
+            .and_then(|id| self.visible_devices().iter().position(|d| d.id == id))
+            .unwrap_or(0);
+        self.device_list_offset = 0;
+    }
+
     fn visible_devices(&self) -> Vec<&Device> {
         let query = self.search.as_deref().unwrap_or("").to_lowercase();
         self.devices
             .iter()
+            .filter(|d| self.show_incompatible || self.platforms.incompatible(d).is_none())
             .filter(|d| {
                 format!("{} {} {}", d.name, d.id, d.platform)
                     .to_lowercase()
@@ -2025,6 +2488,7 @@ impl App {
                     target.id.clone(),
                     target.platform.clone(),
                     target.name.clone(),
+                    target.modes,
                 )
             })
             .collect();
@@ -2052,6 +2516,7 @@ impl App {
             worker.request(
                 generation,
                 self.launch.clone(),
+                self.platforms.clone(),
                 self.tool.clone(),
                 self.targets().into_iter().cloned().collect(),
                 self.ownit,
@@ -2256,6 +2721,8 @@ impl App {
             }
         } else if self.config_index == usize::MAX && !self.visible_entries().is_empty() {
             lines.push("Select a configuration to see details.".into());
+        } else if self.launch.entries.is_empty() && project::is_builtin(&self.launch) {
+            lines.push("No lib/main.dart. Choose a device, then press o to run a different Dart entry point.".into());
         } else if self.launch.entries.is_empty() {
             lines.push(
                 "This configurations array is empty. Add a Dart launch configuration, then reload."
@@ -2265,6 +2732,9 @@ impl App {
             lines.push(
                 "No visible configurations. Clear the filter or show unavailable entries.".into(),
             );
+        }
+        if project::is_builtin(&self.launch) && self.reload_error.is_none() {
+            lines.push("For best results, add .vscode/launch.json with this project's launch configurations. Press r to reload.".into());
         }
         if entry.is_none() && !self.launch.entries.is_empty() {
             let (ready, blocked, checking) = self.availability_counts();
@@ -2289,17 +2759,28 @@ impl App {
         lines
     }
 
-    fn save(&mut self) {
-        if self.persistence_enabled
-            && let Err(error) = state::save(&self.state_path, &self.saved)
-        {
-            self.status = format!("Could not save favorites: {error:#}");
+    fn update_saved(&mut self, edit: impl Fn(&mut State)) {
+        if self.persistence_enabled {
+            match state::update(&self.state_path, |current| {
+                for favorite in &mut current.favorites {
+                    if let Some(live) = self.discovered.iter().find(|d| d.id == favorite.id) {
+                        *favorite = live.saved();
+                    }
+                }
+                edit(current);
+            }) {
+                Ok(saved) => {
+                    self.saved = saved;
+                    return;
+                }
+                Err(error) => self.status = format!("Could not save preferences: {error:#}"),
+            }
         }
+        edit(&mut self.saved);
     }
 
     fn tick(&mut self) -> Result<Update> {
-        let mut changed = self.advance_worktrees();
-        changed |= self.advance_config_reload();
+        let mut changed = self.advance_config_reload();
         changed |= self
             .review
             .as_mut()
@@ -2324,6 +2805,8 @@ impl App {
                 DiscoveryEvent::Started => self.busy = true,
                 DiscoveryEvent::Finished(result) => {
                     self.busy = false;
+                    self.initial_scan = false;
+                    self.discovery_error = result.as_ref().err().cloned();
                     match result {
                         Ok(devices) => {
                             self.discovered = devices;
@@ -2338,6 +2821,9 @@ impl App {
                             self.merge();
                         }
                         Err(error) => {
+                            // Favorites still need to reflect platform changes
+                            // when the SDK cannot refresh the device list.
+                            self.refresh_platforms();
                             self.status =
                                 format!("Device discovery failed: {error}. Press r to retry.")
                         }
@@ -2389,10 +2875,7 @@ impl App {
                     self.active_config,
                     run.outcome.as_deref().unwrap_or("finished")
                 );
-                #[cfg(unix)]
-                {
-                    self.last_session = Some(run);
-                }
+                self.last_session = Some(run);
                 self.back();
                 self.merge();
             }
@@ -2415,6 +2898,7 @@ impl App {
     }
 
     fn back(&mut self) {
+        self.custom_run = None;
         self.close_review();
         self.selection = None;
         self.top_focus = None;
@@ -2437,6 +2921,11 @@ impl App {
         if matches!(key.code, KeyCode::F(_)) {
             return Ok(false);
         }
+        #[cfg(unix)]
+        if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('t') {
+            self.detach = true;
+            return Ok(true);
+        }
         // Global quit owns input before every modal and text selection.
         if self.quit_confirmation {
             match key.code {
@@ -2454,6 +2943,13 @@ impl App {
             self.quit_confirmation = true;
             return Ok(false);
         }
+        if self.custom_run.is_some() {
+            self.custom_event(
+                Event::Key(key),
+                ratatui::layout::Rect::new(0, 0, cols, rows),
+            );
+            return Ok(false);
+        }
         if let Some(worktrees) = &mut self.worktrees
             && worktrees.is_open()
         {
@@ -2462,6 +2958,9 @@ impl App {
                 &self.launch.workspace,
                 ratatui::layout::Rect::new(0, 0, cols, rows),
             );
+            if !worktrees.is_open() {
+                self.pending_worktree_launch = None;
+            }
             return Ok(false);
         }
         if self.batch_report.is_some() {
@@ -2689,10 +3188,12 @@ impl App {
                 key.code,
                 KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End
             ) {
+                let area = ratatui::layout::Rect::new(0, 0, cols, rows);
+                let page = ui::console_content_area(area).height.max(1) as isize;
                 if let Some(run) = self.runs.get_mut(self.active_run) {
                     match key.code {
-                        KeyCode::PageUp => run.scroll(rows.saturating_sub(9).max(1) as isize),
-                        KeyCode::PageDown => run.scroll(-(rows.saturating_sub(9).max(1) as isize)),
+                        KeyCode::PageUp => run.scroll(page),
+                        KeyCode::PageDown => run.scroll(-page),
                         KeyCode::Home => run.set_offset(usize::MAX),
                         _ => run.set_offset(0),
                     }
@@ -2723,7 +3224,8 @@ impl App {
             return Ok(false);
         }
         if self.page == Page::LastLog {
-            let page = rows.saturating_sub(9).max(1) as usize;
+            let area = ratatui::layout::Rect::new(0, 0, cols, rows);
+            let page = usize::from(ui::console_content_area(area).height.max(1));
             match key.code {
                 KeyCode::PageUp => self.last_log_offset = self.last_log_offset.saturating_add(page),
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -2801,6 +3303,11 @@ impl App {
             self.open_worktrees();
             return Ok(false);
         }
+        if key.code == KeyCode::Char('o') && key.modifiers.is_empty() && self.page == Page::Configs
+        {
+            self.open_custom_run();
+            return Ok(false);
+        }
         let index = if self.page == Page::Devices {
             &mut self.device_index
         } else {
@@ -2832,6 +3339,15 @@ impl App {
             }
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('d') if self.page == Page::Devices => self.open_diagnostics_picker(),
+            KeyCode::Char('u') if self.page == Page::Devices => {
+                self.show_incompatible_devices(!self.show_incompatible);
+                self.status = if self.show_incompatible {
+                    "Showing incompatible devices for inspection. Press u to hide them."
+                } else {
+                    "Incompatible devices hidden. Press u to show them."
+                }
+                .into();
+            }
             KeyCode::Char('u') if self.page == Page::Configs => {
                 self.show_unavailable = !self.show_unavailable;
                 self.reveal_unavailable_after_check = false;
@@ -2851,14 +3367,18 @@ impl App {
                     .get(self.device_index)
                     .map(|d| (*d).clone())
                 {
-                    let favorite = self.saved.toggle_favorite(device.saved());
+                    let favorite = !self.saved.is_favorite(&device.id);
                     self.status = format!(
                         "{} {} favorites.",
                         device.name,
                         if favorite { "added to" } else { "removed from" }
                     );
+                    self.update_saved(|saved| {
+                        if saved.is_favorite(&device.id) != favorite {
+                            saved.toggle_favorite(device.saved());
+                        }
+                    });
                     self.merge();
-                    self.save();
                 }
             }
             KeyCode::Esc if self.search.is_some() => {
@@ -2884,6 +3404,14 @@ impl App {
                     .get(self.device_index)
                     .map(|d| (*d).clone())
                 {
+                    if !self.multi
+                        && let Some(platform) = self.platforms.incompatible(&device)
+                    {
+                        self.status = format!(
+                            "This Flutter project does not support {platform}. Choose another device."
+                        );
+                        return Ok(false);
+                    }
                     self.selected_device = Some(device);
                     self.top_focus = None;
                     self.toolbar_offset = 0;
@@ -2892,7 +3420,7 @@ impl App {
                     self.advance_availability();
                     self.reveal_unavailable_after_check = true;
                     let (ready, _, pending) = self.availability_counts();
-                    if ready == 0 && pending == 0 {
+                    if project::is_builtin(&self.launch) || (ready == 0 && pending == 0) {
                         self.show_unavailable = true;
                         self.reveal_unavailable_after_check = false;
                     }
@@ -2906,11 +3434,28 @@ impl App {
                 }
             }
             KeyCode::Enter if self.page == Page::Configs => {
-                self.start_batch(cols, rows);
+                if self.launch.entries.is_empty() && !self.targets().is_empty() {
+                    self.open_custom_run();
+                } else {
+                    self.start_batch(cols, rows);
+                }
             }
             _ => {}
         }
         Ok(false)
+    }
+}
+
+fn launch_source(
+    workspace: &Path,
+    checkout: Option<&flimru::worktrees::Checkout>,
+    config: &flimru::config::LaunchConfig,
+) -> runs::LaunchSource {
+    runs::LaunchSource {
+        workspace: workspace.to_owned(),
+        checkout: checkout.map(|entry| entry.root.clone()),
+        cwd: config.cwd.clone(),
+        label: checkout.map(|entry| worktree_picker::display_text(&entry.name)),
     }
 }
 
@@ -2919,27 +3464,61 @@ fn ensure_sibling_launch(
     rows: &[flimru::worktrees::Checkout],
     config: &flimru::config::LaunchConfig,
     reload_error: Option<ReloadError>,
+    builtin: bool,
 ) -> Result<()> {
     if let Some(error) = reload_error {
         bail!("{error} Reload the worktree's launch configurations before running.");
     }
-    for path in [&checkout.workspace, &checkout.launch] {
+    checkout.validate_paths(builtin)?;
+    validate_launch_paths(checkout, rows, config)
+}
+
+fn validate_launch_paths(
+    checkout: &flimru::worktrees::Checkout,
+    rows: &[flimru::worktrees::Checkout],
+    config: &flimru::config::LaunchConfig,
+) -> Result<()> {
+    let program = config
+        .program
+        .as_deref()
+        .filter(|program| *program != "test")
+        .map(Path::new);
+    // Built-in and one-off targets are relative to the selected Flutter cwd,
+    // which can differ from the directory in which Flimru was opened.
+    let entry = program.map(|path| config.cwd.join(path));
+    if program.is_some_and(Path::is_relative)
+        && let Some(path) = &entry
+    {
         let resolved = path
             .canonicalize()
-            .context("The Flutter workspace or launch file is missing. Refresh worktrees.")?;
-        if !resolved.starts_with(&checkout.root) {
-            bail!(
-                "The Flutter workspace or launch file resolves outside this worktree. Refresh worktrees."
-            );
+            .context("Dart entry point is missing. Refresh worktrees.")?;
+        if !resolved.is_file() || !resolved.starts_with(checkout.workspace.canonicalize()?) {
+            bail!("Dart entry point must be a file in this Flutter workspace.");
         }
     }
-    for (label, path) in std::iter::once(("Working directory", config.cwd.as_path())).chain(
-        config
-            .program
-            .as_deref()
-            .filter(|program| *program != "test")
-            .map(|program| ("Dart entry point", Path::new(program))),
-    ) {
+    // A project may specify its actual target in toolArgs instead of program.
+    // Check every Flutter-side override, including the compact short form.
+    let mut args = config.options();
+    let mut targets = Vec::new();
+    while let Some(arg) = args.next() {
+        let target = match arg.as_str() {
+            "-t" | "--target" => args.next().map(String::as_str),
+            arg => arg
+                .strip_prefix("--target=")
+                .or_else(|| arg.strip_prefix("-t="))
+                .or_else(|| arg.strip_prefix("-t")),
+        };
+        if let Some(target) = target {
+            targets.push(config.cwd.join(target));
+        }
+    }
+    if program.is_none() && targets.is_empty() && !config.is_test() {
+        targets.push(config.cwd.join("lib/main.dart"));
+    }
+    for (label, path) in std::iter::once(("Working directory", config.cwd.as_path()))
+        .chain(entry.as_deref().map(|path| ("Dart entry point", path)))
+        .chain(targets.iter().map(|path| ("Dart target", path.as_path())))
+    {
         if let Ok(resolved) = path.canonicalize() {
             if resolved.to_str().is_none() {
                 bail!("{label} needs a UTF-8 path for this worktree.");
@@ -2962,6 +3541,12 @@ fn ensure_sibling_launch(
 
 impl App {
     fn paste(&mut self, text: &str) {
+        if let Some(dialog) = &mut self.custom_run {
+            if !self.quit_confirmation {
+                dialog.paste(text);
+            }
+            return;
+        }
         if let Some(worktrees) = &mut self.worktrees
             && worktrees.is_open()
         {
@@ -3026,10 +3611,11 @@ impl App {
         match self.clipboard.copy(text) {
             Ok(None) => self.status = "Copying selection…".into(),
             Ok(Some(text)) => {
-                execute!(
-                    std::io::stdout(),
-                    crossterm::clipboard::CopyToClipboard::to_clipboard_from(text)
-                )?;
+                let copy = crossterm::clipboard::CopyToClipboard::to_clipboard_from(text);
+                #[cfg(unix)]
+                execute!(self.terminal_output, copy)?;
+                #[cfg(not(unix))]
+                execute!(std::io::stdout(), copy)?;
                 self.status =
                     "Copy requested. Terminal clipboard permission may be required.".into();
             }
@@ -3042,12 +3628,12 @@ impl App {
         if self.console_ui_owned() {
             return;
         }
-        self.prepare_last_log(area.height.saturating_sub(9).max(1));
+        let content = ui::console_content_area(area);
+        self.prepare_last_log(content.height);
         if area.width < 34 || area.height < 12 {
             return;
         }
         if let Some((screen, offset)) = self.selection_screen() {
-            let content = ui::console_content_area(area);
             let start_row = ui::console_start_row(screen, offset, content.height);
             self.selection = selection::Selection::capture(
                 screen,
@@ -3085,10 +3671,17 @@ impl App {
             }
             return Ok(false);
         }
+        if self.custom_run.is_some() {
+            self.custom_event(Event::Mouse(event), area);
+            return Ok(false);
+        }
         if let Some(worktrees) = &mut self.worktrees
             && worktrees.is_open()
         {
             worktrees.mouse(event, area, &self.launch.workspace);
+            if !worktrees.is_open() {
+                self.pending_worktree_launch = None;
+            }
             return Ok(false);
         }
         if self.batch_report.is_some() {
@@ -3156,7 +3749,7 @@ impl App {
         }
         if self.reviewing() && !self.actions_open && !self.help && !self.quit_confirmation {
             let small = area.width < 34 || area.height < 12;
-            if small || event.row < area.y.saturating_add(3) {
+            if small || event.row < ui::review_area(area).y {
                 if matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
                     && let Some(action) = ui::mouse_action(self, area, event)
                 {
@@ -3188,14 +3781,15 @@ impl App {
             }
             return Ok(false);
         }
+        let content = ui::console_content_area(area);
         if self
             .selection
             .as_ref()
-            .is_some_and(|selection| selection.viewport != ui::console_content_area(area))
+            .is_some_and(|selection| selection.viewport != content)
         {
             self.selection = None;
         }
-        self.prepare_last_log(area.height.saturating_sub(9).max(1));
+        self.prepare_last_log(content.height);
         ui::update_picker_viewport(self, area);
         if matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
             && !self.actions_open
@@ -3269,7 +3863,7 @@ impl App {
                         .min(ui::available_actions(self).len().saturating_sub(1));
                     return Ok(false);
                 }
-                if event.row <= area.y + 2 {
+                if event.row < ui::review_area(area).y {
                     if self.top_focus.is_none() {
                         ui::focus_top(self, false);
                     } else {
@@ -3287,7 +3881,7 @@ impl App {
                     Page::LastLog => {
                         self.last_log_offset =
                             self.last_log_offset.saturating_add_signed(-direction * 3);
-                        self.prepare_last_log(area.height.saturating_sub(9).max(1));
+                        self.prepare_last_log(content.height);
                     }
                     Page::Devices | Page::Configs => {
                         self.searching = false;
@@ -3328,15 +3922,19 @@ impl App {
                 && area.height >= 12
                 && let Some((screen, offset)) = self.selection_screen()
             {
-                let content = ui::console_content_area(area);
                 let start_row = ui::console_start_row(screen, offset, content.height);
-                self.selection = selection::Selection::capture_history(
+                if let Some(mut selection) = selection::Selection::capture(
                     screen,
                     start_row,
                     content,
                     (event.column, event.row).into(),
-                );
-                if self.selection.is_some() {
+                ) {
+                    if let Some(Ok(frozen)) = self.capture_screen() {
+                        selection.attach_history(frozen, start_row);
+                    } else {
+                        self.status = "Large console. Selection limited to visible rows.".into();
+                    }
+                    self.selection = Some(selection);
                     self.dragging_scrollbar = None;
                     return Ok(false);
                 }
@@ -3369,6 +3967,7 @@ impl App {
             && !matches!(
                 action,
                 ui::MouseAction::CloseConsole(_)
+                    | ui::MouseAction::CustomRun
                     | ui::MouseAction::CloseLastLog
                     | ui::MouseAction::SelectText
                     | ui::MouseAction::SearchConsole
@@ -3409,6 +4008,7 @@ impl App {
                 | MouseAction::Back
                 | MouseAction::Refresh
                 | MouseAction::ReloadConfigs
+                | MouseAction::CustomRun
                 | MouseAction::ConfigurationDiagnostics
                 | MouseAction::ToggleUnavailable
                 | MouseAction::ExplainConfiguration
@@ -3420,6 +4020,10 @@ impl App {
             view.dismiss_operation_details();
         }
         let key = match action {
+            MouseAction::CustomRun => {
+                self.open_custom_run();
+                return Ok(false);
+            }
             MouseAction::FocusToolbar(index) => {
                 ui::focus_toolbar_item(self, index);
                 return Ok(false);
@@ -3632,6 +4236,11 @@ impl App {
                 }
                 return Ok(false);
             }
+            #[cfg(unix)]
+            MouseAction::Detach => {
+                self.detach = true;
+                return Ok(true);
+            }
             MouseAction::Quit => {
                 self.actions_open = false;
                 self.quit_confirmation = true;
@@ -3832,7 +4441,15 @@ mod tests {
         ]}"#, &workspace.join("launch.json"), &workspace).unwrap();
         let discovery = Discovery::start(tool.clone(), Duration::from_secs(3600));
         let mut app = App {
+            #[cfg(unix)]
+            detach: false,
+            #[cfg(unix)]
+            terminal_output: Vec::new(),
+            initial_scan: true,
+            discovery_error: None,
+            custom_run: None,
             worktrees: None,
+            pending_worktree_launch: None,
             refresh_interval: Duration::from_secs(10),
             selection: None,
             clipboard: clipboard::Clipboard::default(),
@@ -3856,6 +4473,8 @@ mod tests {
             persistence_enabled: false,
             discovered: vec![],
             devices: vec![],
+            platforms: Default::default(),
+            show_incompatible: false,
             device_index: 0,
             config_index: 0,
             show_unavailable: false,
@@ -3882,7 +4501,6 @@ mod tests {
             pending_export: None,
             last_operation: None,
             last_log: None,
-            #[cfg(unix)]
             last_session: None,
             last_log_source: None,
             last_log_max_columns: 1,
@@ -3910,6 +4528,63 @@ mod tests {
         app.merge();
         app.settle_availability();
         app
+    }
+
+    #[test]
+    fn temporarily_missing_favorite_preserves_discovered_device_modes() {
+        use flimru::device::DeviceModes;
+        let mut app = app();
+        let mut phone = app.devices[0].clone();
+        phone.modes = DeviceModes::DebugOnly;
+        phone.available = true;
+        app.discovered = vec![phone.clone()];
+        app.saved.favorites.push(phone.saved());
+        app.marked_devices = vec![phone.clone()];
+        app.selected_device = Some(phone.clone());
+        app.merge();
+        app.discovered.clear();
+        app.merge();
+        assert_eq!(
+            app.selected_device.as_ref().unwrap().modes,
+            DeviceModes::DebugOnly
+        );
+        assert_eq!(app.marked_devices[0].modes, DeviceModes::DebugOnly);
+        phone.modes = DeviceModes::Unrestricted;
+        app.discovered.push(phone);
+        app.merge();
+        assert_eq!(app.marked_devices[0].modes, DeviceModes::Unrestricted);
+    }
+
+    #[test]
+    fn sibling_launch_checks_target_overrides_before_the_separator() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkout = |name: &str| {
+            let root = directory.path().canonicalize().unwrap().join(name);
+            std::fs::create_dir(&root).unwrap();
+            flimru::worktrees::Checkout {
+                root: root.clone(),
+                workspace: root.clone(),
+                launch: root.join("launch.json"),
+                name: name.into(),
+                unavailable: None,
+            }
+        };
+        let rows = [checkout("first"), checkout("second")];
+        let mut config = app().launch.configurations[0].clone();
+        config.cwd = rows[1].workspace.clone();
+        let target = rows[0].workspace.join("other.dart");
+        std::fs::write(&target, "").unwrap();
+        let target = target.to_string_lossy().to_string();
+        for args in [
+            vec!["-t".to_owned(), target.clone()],
+            vec![format!("--target={target}")],
+            vec![format!("-t{target}")],
+        ] {
+            config.tool_args = args;
+            assert!(validate_launch_paths(&rows[1], &rows, &config).is_err());
+            config.tool_args.insert(0, "--".into());
+            validate_launch_paths(&rows[1], &rows, &config).unwrap();
+        }
     }
 
     fn catalog_result(app: &App, raw: &str, generation: u64, source: ReloadSource) -> ReloadResult {
@@ -4394,7 +5069,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(",")
         );
-        assert!(raw.len() < config_reload::MAX_LAUNCH_FILE_BYTES);
+        assert!(raw.len() < flimru::config_reload::MAX_LAUNCH_FILE_BYTES);
         let mut app = reload_test_app(&raw);
         let session = Session::start(
             &flimru::tool::RunCommand {
@@ -4692,6 +5367,7 @@ mod tests {
                 name: format!("Phone {i}"),
                 platform: "ios".into(),
                 available: true,
+                modes: Default::default(),
                 favorite: false,
             })
             .collect();
@@ -4921,6 +5597,7 @@ mod tests {
             name: "Pixel".into(),
             platform: "android-arm64".into(),
             available: true,
+            modes: Default::default(),
             favorite: false,
         }];
         app.merge();
@@ -5146,14 +5823,60 @@ mod tests {
         assert_eq!(app.last_log.as_ref().unwrap().screen().scrollback(), 0);
     }
     #[test]
+    fn tiny_failure_console_can_render_wide_diagnostics() {
+        let run = runs::Run::failed(app().devices[0].clone(), "Test".into(), "界".into(), 0, 1);
+        assert_eq!(run.screen().unwrap().size(), (2, 2));
+        assert_eq!(run.historical_columns(), 2);
+    }
+
+    #[test]
+    fn oversized_drag_history_falls_back_to_copying_visible_rows() {
+        let area = ratatui::layout::Rect::new(0, 0, 112, 32);
+        let content = ui::console_content_area(area);
+        for alternate in [false, true] {
+            let mut app = app();
+            let mut parser = vt100::Parser::new(content.height, content.width, 1000);
+            if alternate {
+                parser.process(b"\x1b[?1049h");
+            }
+            parser.process(b"alpha text");
+            app.last_log = Some(parser);
+            app.page = Page::LastLog;
+            // Model a previously wide console without allocating its full history.
+            app.last_log_max_columns = u16::MAX;
+            app.last_log_scrollback = if alternate { 0 } else { 1000 };
+            app.mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: content.x,
+                    row: content.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                area,
+            )
+            .unwrap();
+            assert!(app.status.contains("visible rows"));
+            let selection = app.selection.as_mut().unwrap();
+            assert_eq!(selection.scroll_position(), None);
+            assert_eq!(
+                selection
+                    .finish((content.x + 4, content.y).into())
+                    .as_deref(),
+                Some("alpha")
+            );
+        }
+    }
+
+    #[test]
     fn text_selection_freezes_only_the_view_and_clears_without_leaving_console() {
         use ratatui::{Terminal, backend::TestBackend, layout::Rect};
         let mut app = app();
-        let mut parser = vt100::Parser::new(23, 109, 1000);
+        let area = Rect::new(0, 0, 112, 32);
+        let viewport = ui::console_content_area(area);
+        let mut parser = vt100::Parser::new(viewport.height, viewport.width, 1000);
         parser.process(b"alpha text\r\nbeta");
         app.last_log = Some(parser);
         app.page = Page::LastLog;
-        let area = Rect::new(0, 0, 112, 32);
         let content = ui::console_content_area(area);
         let event = |kind, x, y| MouseEvent {
             kind,

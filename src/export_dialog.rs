@@ -458,7 +458,7 @@ fn bounded_text(text: &str, max_bytes: usize) -> String {
     out
 }
 
-fn input_window(text: &str, cursor: usize, width: usize) -> (String, usize) {
+pub(crate) fn input_window(text: &str, cursor: usize, width: usize) -> (String, usize) {
     if width < 2 {
         return (String::new(), 0);
     }

@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::project;
 use anyhow::{Context, Result, bail, ensure};
 
 const MAX_GIT_OUTPUT: u64 = 1024 * 1024;
@@ -23,6 +24,7 @@ pub struct Project {
     pub workspace_relative: PathBuf,
     launch: PathBuf,
     launch_relative: Option<PathBuf>,
+    explicit: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -34,6 +36,55 @@ pub struct Checkout {
     pub unavailable: Option<&'static str>,
 }
 
+impl Checkout {
+    /// Validate the files that actually supplied a sibling's catalog. Also
+    /// run this immediately before spawning: symlinks may have been replaced
+    /// since the picker prepared the checkout.
+    pub fn validate_paths(&self, builtin: bool) -> Result<()> {
+        let inside = |path: &Path| -> Result<()> {
+            let resolved = path
+                .canonicalize()
+                .context("A Flutter project path is missing. Refresh worktrees.")?;
+            ensure!(
+                resolved.starts_with(&self.root),
+                "A Flutter project path resolves outside this worktree. Refresh worktrees."
+            );
+            ensure!(
+                resolved.to_str().is_some(),
+                "Use UTF-8 paths for this Flutter workspace."
+            );
+            Ok(())
+        };
+        inside(&self.workspace)?;
+        if !builtin {
+            ensure!(
+                self.launch.is_file(),
+                "The launch file is missing. Refresh worktrees."
+            );
+            return inside(&self.launch);
+        }
+        ensure!(
+            self.launch == self.workspace.join(project::LAUNCH_PATH)
+                && project::launch_missing(&self.workspace),
+            "The launch file changed. Reload this worktree's configurations before running."
+        );
+        let directory = self.workspace.join(".vscode");
+        if directory.is_dir() {
+            inside(&directory)?;
+        }
+        inside(&self.workspace.join("pubspec.yaml"))?;
+        let main = self.workspace.join("lib/main.dart");
+        if fs::symlink_metadata(&main).is_ok() {
+            inside(&main)?;
+        }
+        ensure!(
+            project::has_flutter_pubspec(&self.workspace),
+            "No Flutter project in this worktree."
+        );
+        Ok(())
+    }
+}
+
 /// Captured after Git verifies membership. File identities let the launcher
 /// detect replacement without waiting for a subprocess on the input thread.
 #[derive(Debug, PartialEq, Eq)]
@@ -43,6 +94,7 @@ pub struct CheckoutIdentity {
     root_stamp: FileStamp,
     marker_stamp: FileStamp,
     registration_stamp: FileStamp,
+    head_stamp: FileStamp,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -90,6 +142,7 @@ impl CheckoutIdentity {
             root_stamp: FileStamp::read(root)?,
             marker_stamp: FileStamp::read(&root.join(".git"))?,
             registration_stamp: FileStamp::read(registration)?,
+            head_stamp: FileStamp::read(&registration.join("HEAD"))?,
         })
     }
 
@@ -114,6 +167,11 @@ struct GitCheckout {
 
 impl Project {
     pub fn detect(workspace: &Path, launch: &Path) -> Result<Self> {
+        Self::detect_with_launch(workspace, launch, false)
+    }
+
+    pub fn detect_with_launch(workspace: &Path, launch: &Path, explicit: bool) -> Result<Self> {
+        let supplied_workspace = workspace;
         let workspace = workspace
             .canonicalize()
             .context("Flutter workspace is missing")?;
@@ -125,6 +183,7 @@ impl Project {
             .to_owned();
         let launch_relative = launch
             .strip_prefix(&workspace)
+            .or_else(|_| launch.strip_prefix(supplied_workspace))
             .ok()
             .filter(|relative| {
                 relative
@@ -146,6 +205,7 @@ impl Project {
             workspace_relative,
             launch: launch.to_owned(),
             launch_relative,
+            explicit,
         })
     }
 
@@ -178,34 +238,40 @@ impl Project {
                     .as_ref()
                     .map_or_else(|| self.launch.clone(), |relative| workspace.join(relative))
             };
-            let unavailable = if info.prunable || canonical.is_err() {
-                Some("Checkout is missing or no longer linked")
-            } else if root == self.origin {
-                None
-            } else if self.launch_relative.is_none() {
-                Some("The launch file is outside the original Flutter workspace")
-            } else if workspace.to_str().is_none() || launch.to_str().is_none() {
-                Some("Use a UTF-8 path for this Flutter workspace")
-            } else if !workspace.is_dir() {
-                Some("Flutter workspace directory is missing")
-            } else if !launch.is_file() {
-                Some("No launch file in this checkout")
-            } else {
-                None
-            };
-            let name = info.branch.unwrap_or_else(|| {
-                info.head.map_or_else(
-                    || "No commits".into(),
-                    |head| format!("Detached · {}", head.chars().take(7).collect::<String>()),
-                )
-            });
-            checkouts.push(Checkout {
+            let mut checkout = Checkout {
                 root,
                 workspace,
                 launch,
-                name,
-                unavailable,
-            });
+                name: info.branch.unwrap_or_else(|| {
+                    info.head.map_or_else(
+                        || "No commits".into(),
+                        |head| format!("Detached · {}", head.chars().take(7).collect::<String>()),
+                    )
+                }),
+                unavailable: None,
+            };
+            checkout.unavailable = if info.prunable || canonical.is_err() {
+                Some("Checkout is missing or no longer linked")
+            } else if checkout.root == self.origin {
+                None
+            } else if self.launch_relative.is_none() {
+                Some("The launch file is outside the original Flutter workspace")
+            } else if checkout.workspace.to_str().is_none() || checkout.launch.to_str().is_none() {
+                Some("Use a UTF-8 path for this Flutter workspace")
+            } else if !checkout.workspace.is_dir() {
+                Some("Flutter workspace directory is missing")
+            } else if checkout.launch.is_file() {
+                None
+            } else if fs::symlink_metadata(&checkout.launch).is_ok() {
+                Some("The launch path must resolve to a readable file")
+            } else if self.explicit || !checkout.workspace.join("pubspec.yaml").is_file() {
+                Some("No launch file in this checkout")
+            } else if checkout.validate_paths(true).is_err() {
+                Some("Use a Flutter project and entry point inside this worktree")
+            } else {
+                None
+            };
+            checkouts.push(checkout);
         }
         Ok(checkouts)
     }
@@ -222,23 +288,18 @@ impl Project {
                 && common_dir(&checkout.root)? == self.common_dir,
             "Checkout moved or no longer belongs to this repository. Refresh worktrees."
         );
+        ensure!(
+            self.checkouts(&checkout.root)?.iter().any(|row| {
+                row.root == checkout.root
+                    && row.name == checkout.name
+                    && row.workspace == checkout.workspace
+                    && row.launch == checkout.launch
+                    && row.unavailable.is_none()
+            }),
+            "Worktree changed since it was listed. Refresh worktrees."
+        );
         if checkout.root != self.origin {
-            let workspace = checkout
-                .workspace
-                .canonicalize()
-                .context("Flutter workspace is missing")?;
-            let launch = checkout
-                .launch
-                .canonicalize()
-                .context("Launch file is missing")?;
-            ensure!(
-                workspace.starts_with(&checkout.root) && launch.starts_with(&checkout.root),
-                "The Flutter workspace or launch file resolves outside this worktree"
-            );
-            ensure!(
-                workspace.to_str().is_some() && launch.to_str().is_some(),
-                "Use UTF-8 paths for the Flutter workspace and launch file"
-            );
+            checkout.validate_paths(!self.explicit && !checkout.launch.is_file())?;
         }
         identity.verify(&checkout.root)?;
         Ok(identity)
@@ -453,6 +514,75 @@ mod tests {
             missing[1].unavailable,
             Some("No launch file in this checkout")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_apps_can_use_builtins_but_not_explicit_missing_paths_or_other_checkouts() -> Result<()>
+    {
+        use std::os::unix::fs::symlink;
+        let folder = tempfile::tempdir()?;
+        let root = folder.path().canonicalize()?.join("repo");
+        let sibling = root.with_file_name("linked");
+        let workspace = root.join("apps/mobile");
+        fs::create_dir_all(workspace.join("lib"))?;
+        fs::write(
+            workspace.join("pubspec.yaml"),
+            "dependencies: {flutter: {sdk: flutter}}",
+        )?;
+        fs::write(workspace.join("lib/main.dart"), "")?;
+        git_fixture(&root, &["init", "-q", "-b", "main"]);
+        git_fixture(&root, &["add", "."]);
+        git_fixture(&root, &["commit", "-qm", "fixture"]);
+        git_fixture(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                sibling.to_str().unwrap(),
+            ],
+        );
+
+        let launch = workspace.join(project::LAUNCH_PATH);
+        let project = Project::detect(&workspace, &launch)?;
+        let rows = project.checkouts(&workspace)?;
+        let linked = &rows[1];
+        assert_eq!(linked.unavailable, None);
+        let identity = project.validate(linked)?;
+        let builtins = project::load(&linked.launch, &linked.workspace, false)?;
+        assert!(project::is_builtin(&builtins));
+        assert_eq!(builtins.configurations[0].cwd, linked.workspace);
+        assert!(!linked.workspace.join(".vscode").exists());
+        fs::create_dir(workspace.join(".vscode"))?;
+        fs::write(&launch, r#"{"configurations":[]}"#)?;
+        let explicit = Project::detect_with_launch(&workspace, &launch, true)?;
+        assert!(explicit.checkouts(&workspace)?[1].unavailable.is_some());
+        assert_eq!(project.checkouts(&workspace)?[1].unavailable, None);
+
+        // A checkout identity can remain valid while project symlinks change.
+        for path in ["lib/main.dart", "pubspec.yaml"] {
+            let local = linked.workspace.join(path);
+            fs::remove_file(&local)?;
+            symlink(workspace.join(path), &local)?;
+            identity.verify(&linked.root)?;
+            assert!(linked.validate_paths(true).is_err());
+            assert!(project.checkouts(&workspace)?[1].unavailable.is_some());
+            fs::remove_file(&local)?;
+            fs::copy(workspace.join(path), &local)?;
+        }
+        let directory = linked.workspace.join(".vscode");
+        symlink(workspace.join(".vscode"), &directory)?;
+        assert!(project.validate(linked).is_err());
+        fs::remove_file(&directory)?;
+        fs::create_dir(&directory)?;
+        fs::write(&linked.launch, r#"{"configurations":[{"name":"Staging"}]}"#)?;
+        assert!(linked.validate_paths(true).is_err());
+        project.validate(linked)?;
+        let updated = project::load(&linked.launch, &linked.workspace, false)?;
+        assert_eq!(updated.entries[0].name, "Staging");
+        Ok(())
     }
 
     #[cfg(unix)]

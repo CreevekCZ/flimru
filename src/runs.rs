@@ -26,12 +26,14 @@ pub struct LaunchSource {
 
 pub struct Run {
     pub launch_source: Option<LaunchSource>,
+    command: Option<(u64, bool)>,
     pub uses_device: bool,
     pub id: RunId,
     pub max_columns: u16,
     pub history_capacity: usize,
     pub device: Device,
     pub config: String,
+    pub flavor: Option<String>,
     pub hot_capabilities: HotCapabilities,
     pub session: Option<Session>,
     pub console: Option<vt100::Parser>,
@@ -44,6 +46,24 @@ pub struct Run {
 }
 
 impl Run {
+    // Match a one-off launch to the identical planned command even when
+    // display names differ. Do not retain or expose argv or environment values.
+    fn fingerprint(plan: &flimru::tool::RunCommand) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        (&plan.executable, &plan.cwd, &plan.args, &plan.env).hash(&mut hash);
+        hash.finish()
+    }
+
+    pub fn record_plan(&mut self, plan: &flimru::tool::RunCommand, custom: bool) {
+        self.command = Some((Self::fingerprint(plan), custom));
+    }
+
+    pub fn duplicates_one_off(&self, plan: &flimru::tool::RunCommand, custom: bool) -> bool {
+        self.command
+            .is_some_and(|(key, one_off)| (custom || one_off) && key == Self::fingerprint(plan))
+    }
+
     pub fn running(
         device: Device,
         config: String,
@@ -53,11 +73,13 @@ impl Run {
         Self {
             id: next_id(),
             launch_source: None,
+            command: None,
             uses_device: true,
             max_columns: session.max_columns,
             history_capacity: Session::SCROLLBACK_CAPACITY,
             device,
             config,
+            flavor: None,
             hot_capabilities,
             session: Some(session),
             console: None,
@@ -71,7 +93,8 @@ impl Run {
     }
 
     pub fn failed(device: Device, config: String, error: String, rows: u16, cols: u16) -> Self {
-        let mut console = vt100::Parser::new(rows.max(1), cols.max(1), 0);
+        let (rows, cols) = (rows.max(2), cols.max(2));
+        let mut console = vt100::Parser::new(rows, cols, 0);
         // Render errors as data, never as terminal escape instructions.
         let message: String = error.chars().filter(|c| !c.is_control()).collect();
         let diagnostic = format!("Cannot start: {message}");
@@ -86,11 +109,13 @@ impl Run {
         Self {
             id: next_id(),
             launch_source: None,
+            command: None,
             uses_device: true,
-            max_columns: cols.max(1),
+            max_columns: cols,
             history_capacity: 0,
             device,
             config,
+            flavor: None,
             hot_capabilities: HotCapabilities::Unsupported(HotExclusion::CustomRunner),
             session: None,
             console: Some(console),
@@ -99,7 +124,7 @@ impl Run {
             scrollback_len: 0,
             outcome: Some(format!("failed: {message}")),
             offset: 0,
-            view_rows: rows.max(1),
+            view_rows: rows,
         }
     }
 

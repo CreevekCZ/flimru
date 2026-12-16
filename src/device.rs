@@ -18,11 +18,27 @@ const SCAN_TIMEOUT: Duration = Duration::from_secs(25);
 const POLL_INTERVAL: Duration = Duration::from_millis(30);
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 
+/// Only exclude modes when the discovery snapshot proves a restriction.
+/// Favorites and deviceId entries may have no live metadata at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeviceModes {
+    #[default]
+    Unrestricted,
+    DebugOnly,
+}
+
+impl DeviceModes {
+    pub fn supports(self, mode: &str) -> bool {
+        self == Self::Unrestricted || mode == "debug"
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
     pub id: String,
     pub name: String,
     pub platform: String,
+    pub modes: DeviceModes,
     /// Cached favorites and configuration targets remain selectable when false.
     pub available: bool,
     pub favorite: bool,
@@ -69,6 +85,7 @@ pub fn merge_devices(
                 name: saved.name.clone(),
                 platform: saved.platform.clone(),
                 available: false,
+                modes: Default::default(),
                 favorite: true,
             })
             .favorite = true;
@@ -92,6 +109,7 @@ pub fn merge_devices(
                 name: name.to_owned(),
                 platform: platform.to_owned(),
                 available: false,
+                modes: Default::default(),
                 favorite: false,
             }
         });
@@ -218,6 +236,7 @@ struct MachineDevice {
     #[serde(default)]
     target_platform: String,
     is_supported: Option<bool>,
+    emulator: Option<bool>,
 }
 
 /// Read Flutter's machine output, tolerating diagnostic banners before its
@@ -259,11 +278,21 @@ pub fn parse_devices(output: &[u8]) -> Result<Vec<Device>, String> {
             return Err("Flutter device JSON contains an empty device ID.".to_owned());
         }
         if ids.insert(device.id.clone()) {
+            // Flutter labels iOS simulators with emulator=true. Modern Android
+            // ARM64 and x64 emulators also set it but support non-debug modes.
+            let modes = if (device.target_platform == "ios" && device.emulator == Some(true))
+                || device.target_platform == "android-x86"
+            {
+                DeviceModes::DebugOnly
+            } else {
+                DeviceModes::Unrestricted
+            };
             devices.push(Device {
                 id: device.id,
                 name: device.name,
                 platform: device.target_platform,
                 available: true,
+                modes,
                 favorite: false,
             });
         }
@@ -504,6 +533,7 @@ mod tests {
             name: name.to_owned(),
             platform: "ios".to_owned(),
             available: true,
+            modes: Default::default(),
             favorite: false,
         }
     }

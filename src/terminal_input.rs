@@ -1,5 +1,5 @@
 //! Check hangups without consuming input. A lost terminal must never keep the
-//! input reader or its Flutter children running in the background.
+//! input reader attached. On Unix, live Flutter PTYs stay with the owner.
 #[cfg(unix)]
 pub fn connected() -> std::io::Result<bool> {
     Ok(connected_fd(libc::STDIN_FILENO)? && connected_fd(libc::STDOUT_FILENO)?)

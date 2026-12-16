@@ -1,23 +1,20 @@
 //! The stdio MCP lifecycle and five tools. Tool calls use the same socket
 //! protocol as the CLI; initialization and discovery require no open TUI.
 
-use super::{Control, Request, transport};
+use super::{Client, Control, GUIDANCE, Request, transport};
 use anyhow::{Result, ensure};
 use clap::ValueEnum;
 use serde_json::{Value, json};
-use std::{
-    io::{self, BufRead, Read, Write},
-    path::{Path, PathBuf},
-};
+use std::io::{self, BufRead, Read, Write};
 
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-pub fn serve(workspace: PathBuf) -> Result<()> {
+pub(super) fn serve(client: Client) -> Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut line = Vec::new();
     let mut server = StdioServer {
-        workspace: &workspace,
+        client: &client,
         protocol: None,
         ready: false,
     };
@@ -43,7 +40,7 @@ pub fn serve(workspace: PathBuf) -> Result<()> {
 }
 
 struct StdioServer<'a> {
-    workspace: &'a Path,
+    client: &'a Client,
     protocol: Option<&'static str>,
     ready: bool,
 }
@@ -85,7 +82,7 @@ impl StdioServer<'_> {
                     "protocolVersion": version,
                     "serverInfo": {"name": "flimru", "version": env!("CARGO_PKG_VERSION")},
                     "capabilities": {"tools": {}},
-                    "instructions": "Use Flimru to start, inspect, and control Flutter runs in this workspace. The user opens the Flimru TUI. List sessions before launching, use exact target values from flimru_targets, and keep the next cursor from flimru_logs."
+                    "instructions": format!("No open terminal is needed. Check flimru_sessions and reuse a matching workspace, device and configuration first. Linked Git worktrees share one owner. Use a worktrees[].selector from flimru_sessions or flimru_targets as worktree on both flimru_targets and flimru_start. Without a selector, these tools use the server checkout. Use exact target values, edit only the chosen workspace, and keep the next cursor from flimru_logs. {GUIDANCE}")
                 })
             }
             Some("ping") => json!({}),
@@ -124,6 +121,14 @@ impl StdioServer<'_> {
                 !fields.contains_key("action") && !fields.contains_key("until"),
                 "Unexpected tool argument."
             );
+            // A present but invalid selector must never turn into the
+            // default checkout (Option<String> otherwise accepts null).
+            if let Some(selector) = fields.get("worktree") {
+                ensure!(
+                    selector.as_str().is_some_and(|s| !s.trim().is_empty()),
+                    "Specify a non-empty worktree selector or omit worktree."
+                );
+            }
             fields.insert("action".into(), json!(action));
             let request: Request = serde_json::from_value(args)?;
             if let Request::Logs { limit, .. } = &request {
@@ -132,7 +137,7 @@ impl StdioServer<'_> {
                     "Log limit must be between 4 and 65536 bytes."
                 );
             }
-            transport::request(self.workspace, request)
+            self.client.request(request)
         })();
         Some(match result {
             Ok(value) => {
@@ -154,28 +159,35 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
 }
 
 fn tools() -> [Value; 5] {
+    let worktree = || json!({"type":"string","minLength":1,"description":"Optional worktrees[].selector, exact branch or absolute checkout path. Defaults to this MCP server’s project. Prefer the selector to detect replacements."});
     let id = || json!({"type": "string", "description": "Full session ID returned by Flimru."});
     [
         tool(
             "flimru_targets",
-            "List exact device IDs and VS Code launch configurations known to the open Flimru window. Use next_config_offset to get the next configuration page.",
-            json!({"config_offset": {"type": "integer", "minimum": 0, "default": 0}}),
+            &format!(
+                "Discover worktrees, exact device IDs, availability and launch options without a terminal. Devices incompatible with the project's platforms are hidden. Use show_incompatible for diagnostics and check unavailable_devices per configuration. Pass worktree to inspect that checkout’s own SDK and configurations, then reuse the returned worktree on start. Outside Git omit worktree. Use next_config_offset for the next page. {GUIDANCE}"
+            ),
+            json!({"worktree": worktree(), "show_incompatible": {"type": "boolean", "default": false, "description": "Include incompatible devices for inspection. This does not enable launching on unsupported platforms."}, "config_offset": {"type": "integer", "minimum": 0, "default": 0}}),
             &[],
             true,
         ),
         tool(
             "flimru_sessions",
-            "List live and retained ended sessions, or inspect one by ID. Check state, exit outcome and control availability. A null control reason means available.",
+            "Check for reusable sessions first. List live and retained ended sessions or inspect one by ID. Use worktrees[].selector for a different checkout even when no runs exist. Check state, exit outcome and control availability. A null control reason means available.",
             json!({"id": id()}),
             &[],
             true,
         ),
         tool(
             "flimru_start",
-            "Start one run in the open Flimru window. Provide the exact device ID and either config (exact name) or config_index (one-based). Save the returned session ID.",
+            "Start one run with an exact device ID. Pass the worktree returned by flimru_targets to start there without changing the open catalog. All linked checkouts share one owner. Choose config or config_index, or use one-off entry/mode/flavor options separately. Built-in Debug is the default when no launch file exists. Save the session ID.",
             json!({
+                "worktree": worktree(),
                 "device": {"type": "string", "description": "Exact device ID from flimru_targets."},
                 "config": {"type": "string", "description": "Exact unambiguous configuration name."},
+                "entry": {"type":"string","description":"One-off existing workspace-relative Dart app entry point, default lib/main.dart."},
+                "mode": {"type":"string","enum":["debug","profile","release"],"description":"One-off Flutter mode, default debug."},
+                "flavor": {"type":"string","description":"One-off verified Flutter flavor name."},
                 "config_index": {"type": "integer", "minimum": 1, "description": "One-based configuration index from flimru_targets."}
             }),
             &["device"],
@@ -194,7 +206,7 @@ fn tools() -> [Value; 5] {
         ),
         tool(
             "flimru_control",
-            "Request a named control on one Flutter session. Reload and restart report delivery to Flimru; read logs for Flutter's result. Stop preserves the other sessions and the window.",
+            "Request a named control on one Flutter session. Read logs for Flutter's reload or restart result. Stop preserves every other session.",
             json!({
                 "id": id(),
                 "control": {"type": "string", "enum": Control::value_variants()}

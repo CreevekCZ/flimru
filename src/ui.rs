@@ -28,6 +28,7 @@ pub enum MouseAction {
     SelectConfig(usize),
     ToggleFavorite(usize),
     NextOrRun,
+    CustomRun,
     Back,
     Refresh,
     ReloadConfigs,
@@ -35,6 +36,8 @@ pub enum MouseAction {
     ToggleUnavailable,
     ExplainConfiguration,
     LastLog,
+    #[cfg(unix)]
+    Detach,
     Quit,
     Help,
     DismissHelp,
@@ -114,7 +117,7 @@ pub fn available_actions(app: &App) -> Vec<ActionItem> {
     );
     if app.has_worktrees() && !owns_console_ui {
         add(
-            "Switch worktree",
+            "Switch catalog",
             if matches!(app.page, Page::Devices | Page::Configs) {
                 "w"
             } else {
@@ -145,6 +148,8 @@ pub fn available_actions(app: &App) -> Vec<ActionItem> {
                         } else {
                             "Choose device"
                         }
+                    } else if app.has_linked_worktrees() {
+                        "Choose worktree"
                     } else {
                         "Run configuration"
                     },
@@ -158,7 +163,21 @@ pub fn available_actions(app: &App) -> Vec<ActionItem> {
                     "d",
                     MouseAction::ConfigurationDiagnostics,
                 );
+                if app.show_incompatible || app.incompatible_count() > 0 {
+                    add(
+                        if app.show_incompatible {
+                            "Hide incompatible devices"
+                        } else {
+                            "Show incompatible devices"
+                        },
+                        "u",
+                        MouseAction::ToggleUnavailable,
+                    );
+                }
             } else {
+                if !app.targets().is_empty() {
+                    add("Custom run", "o", MouseAction::CustomRun);
+                }
                 add(
                     if app.show_unavailable {
                         "Hide unavailable"
@@ -425,6 +444,8 @@ pub fn available_actions(app: &App) -> Vec<ActionItem> {
         },
         MouseAction::Help,
     );
+    #[cfg(unix)]
+    add("Detach · keep runs", "Ctrl+t", MouseAction::Detach);
     add("Quit launcher", "Ctrl+q", MouseAction::Quit);
     items
 }
@@ -600,9 +621,6 @@ fn toolbar_buttons(app: &App, compact: bool) -> Vec<Button> {
     match app.page {
         Page::Devices => {
             add("Next".into(), MouseAction::NextOrRun);
-            if app.has_linked_worktrees() {
-                add("Worktrees".into(), MouseAction::Worktrees);
-            }
             add(
                 format!(
                     "Multi{}{}",
@@ -613,6 +631,17 @@ fn toolbar_buttons(app: &App, compact: bool) -> Vec<Button> {
             );
             add("Refresh".into(), MouseAction::Refresh);
             add("Configs".into(), MouseAction::ReloadConfigs);
+            if app.show_incompatible || app.incompatible_count() > 0 {
+                add(
+                    if app.show_incompatible {
+                        "Hide incompatible"
+                    } else {
+                        "Show incompatible"
+                    }
+                    .into(),
+                    MouseAction::ToggleUnavailable,
+                );
+            }
             if app.last_log.is_some() {
                 add(
                     if compact { "Logs" } else { "Last console" }.into(),
@@ -631,12 +660,22 @@ fn toolbar_buttons(app: &App, compact: bool) -> Vec<Button> {
                     .into(),
                     MouseAction::ExplainConfiguration,
                 );
+            } else if app.launch.entries.is_empty() && !app.targets().is_empty() {
+                add("Custom".into(), MouseAction::CustomRun);
             } else if app
                 .visible_entries()
                 .get(app.config_index)
                 .is_some_and(|entry| app.assessment(entry).runnable())
             {
-                add("Run".into(), MouseAction::NextOrRun);
+                add(
+                    if app.has_linked_worktrees() {
+                        "Worktree"
+                    } else {
+                        "Run"
+                    }
+                    .into(),
+                    MouseAction::NextOrRun,
+                );
             } else {
                 let entry = app.visible_entries().get(app.config_index);
                 let pending = entry.map_or(app.availability_counts().2 > 0, |entry| {
@@ -654,8 +693,8 @@ fn toolbar_buttons(app: &App, compact: bool) -> Vec<Button> {
                     MouseAction::ExplainConfiguration,
                 );
             }
-            if app.has_linked_worktrees() {
-                add("Worktrees".into(), MouseAction::Worktrees);
+            if !app.launch.entries.is_empty() && !app.targets().is_empty() {
+                add("Custom".into(), MouseAction::CustomRun);
             }
             add(
                 if app.show_unavailable {
@@ -814,61 +853,36 @@ fn close_tab_action(app: &App, index: usize) -> Option<MouseAction> {
         .map(|_| MouseAction::CloseConsole(index))
 }
 
-/// All eight tabs fit even at the minimum width. Narrow tabs retain their
-/// number, running/ended marker and close target; the console title has full names.
-fn session_tabs(app: &App, area: Rect) -> Vec<Control> {
+fn session_tabs(app: &App, area: Rect) -> Vec<Rect> {
     if !has_session_tabs(app) {
         return vec![];
     }
     let count = app.runs.len().max(1) as u16;
     let gap = u16::from(area.width / count >= 8);
-    let available = area.width.saturating_sub(gap * count.saturating_sub(1));
+    let available = area.width.saturating_sub(gap * (count - 1));
     let mut x = area.x;
-    (0..usize::from(count))
+    (0..count)
         .map(|index| {
-            let width = (available / count + u16::from((index as u16) < available % count)).min(40);
-            let (state, name) = match app.runs.get(index) {
-                Some(run) => (
-                    if run.session.is_some() { "●" } else { "○" },
-                    if let Some(label) = run
-                        .launch_source
-                        .as_ref()
-                        .and_then(|source| source.label.as_deref())
-                    {
-                        format!("{label} · {}", run.device.name)
-                    } else {
-                        format!("{} · {}", run.device.name, run.config)
-                    },
-                ),
-                None => ("○", app.active_config.clone()),
-            };
-            let control = Control {
-                label: format!(" {}{state} {name}", index + 1),
-                rect: Rect::new(x, area.y, width, area.height.min(1)),
-                action: if app.runs.is_empty() {
-                    MouseAction::LastLog
-                } else {
-                    MouseAction::SwitchConsole(index)
-                },
-            };
+            let width = (available / count + u16::from(index < available % count)).min(56);
+            let rect = Rect::new(x, area.y, width, area.height);
             x = x.saturating_add(width + gap);
-            control
+            rect
         })
         .collect()
 }
 
-fn tab_close_rect(tab: &Control) -> Rect {
+fn tab_close_rect(tab: Rect) -> Rect {
     Rect::new(
-        tab.rect.right().saturating_sub(1),
-        tab.rect.y,
-        u16::from(tab.rect.width > 0),
-        tab.rect.height,
+        tab.right().saturating_sub(1),
+        tab.y,
+        u16::from(tab.width > 0),
+        tab.height.min(1),
     )
 }
 
 fn close_tab_hit(app: &App, area: Rect, event: MouseEvent) -> Option<MouseAction> {
     session_tabs(app, area)
-        .iter()
+        .into_iter()
         .enumerate()
         .find_map(|(index, tab)| {
             tab_close_rect(tab)
@@ -876,6 +890,87 @@ fn close_tab_hit(app: &App, area: Rect, event: MouseEvent) -> Option<MouseAction
                 .then(|| close_tab_action(app, index))
                 .flatten()
         })
+}
+
+fn fit_tab_text(text: &str, width: u16) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let text = crate::worktree_picker::display_text(text);
+    let span = Span::raw(&text);
+    if span.width() <= usize::from(width) {
+        return text;
+    }
+    let mut clipped = String::new();
+    let mut columns = 0;
+    for grapheme in span.styled_graphemes(Style::default()) {
+        columns += Span::raw(grapheme.symbol).width();
+        if columns >= usize::from(width) {
+            break;
+        }
+        clipped.push_str(grapheme.symbol);
+    }
+    clipped.push('…');
+    clipped
+}
+
+fn fit_tab_title(device: &str, variant: &str, width: u16) -> String {
+    if variant.is_empty() || width < 7 {
+        return fit_tab_text(device, width);
+    }
+    let available = usize::from(width - 3); // Separator.
+    let device_width = Span::raw(device).width().min(available);
+    let variant_width = Span::raw(variant)
+        .width()
+        .min((available / 2).max(available - device_width));
+    format!(
+        "{} · {}",
+        fit_tab_text(device, (available - variant_width) as u16),
+        fit_tab_text(variant, variant_width as u16),
+    )
+}
+
+fn draw_session_tab(
+    frame: &mut Frame,
+    app: &App,
+    index: usize,
+    tab: Rect,
+    focused: bool,
+    style: Style,
+) {
+    let run = if app.runs.is_empty() {
+        app.last_session.as_ref()
+    } else {
+        app.runs.get(index)
+    };
+    let (device, variant) = run.map_or((app.active_config.as_str(), ""), |run| {
+        (
+            run.device.name.as_str(),
+            run.flavor.as_deref().unwrap_or(&run.config),
+        )
+    });
+    let marker = if run.is_some_and(|run| run.session.is_some()) {
+        '●'
+    } else {
+        '○'
+    };
+    let prefix = if focused { '›' } else { ' ' };
+    let mut title = format!("{prefix}{}{marker}", index + 1);
+    let close = close_tab_action(app, index).is_some();
+    let title_width = tab.width.saturating_sub(u16::from(close));
+    if title_width > 4 {
+        title.push(' ');
+        title.push_str(&fit_tab_title(device, variant, title_width - 4));
+    }
+
+    frame.render_widget(Block::default().style(style), tab);
+    frame.render_widget(
+        Paragraph::new(title).style(style),
+        Rect::new(tab.x, tab.y, title_width, 1),
+    );
+    if close {
+        frame.render_widget(Paragraph::new("×").style(style), tab_close_rect(tab));
+    }
 }
 
 fn toolbar_layout(area: Rect) -> (Rect, Rect) {
@@ -1010,9 +1105,6 @@ pub fn top_hit(app: &App, area: Rect, event: MouseEvent) -> Option<TopFocus> {
     }
     let rectangles: Vec<_> = if has_session_tabs(app) {
         session_tabs(app, parts[1])
-            .into_iter()
-            .map(|c| c.rect)
-            .collect()
     } else {
         navigation_tabs(parts[1])
             .into_iter()
@@ -1071,6 +1163,23 @@ fn small_exit_buttons(area: Rect) -> Option<(Rect, Rect)> {
             Rect::new(area.x + 9, area.bottom() - 1, 8, 1),
         )
     })
+}
+
+fn small_quit_text(area: Rect, active: bool) -> String {
+    // At 18 × 3 the buttons leave only two rows for the consequences.
+    let warning = if !active {
+        "Quit Flimru?"
+    } else if cfg!(unix) {
+        "Quit stops all\nCtrl+t detaches"
+    } else {
+        "Quit stops all"
+    };
+    let keys = if area.width < 26 {
+        "Enter/Y Quit\nEsc/N Cancel"
+    } else {
+        "Enter/Y Quit  Esc/N Cancel"
+    };
+    format!("{warning}\n{keys}")
 }
 
 /// Exact text rectangle, excluding borders and the scrollbar gutter.
@@ -1144,7 +1253,8 @@ pub fn mouse_action(app: &App, area: Rect, event: MouseEvent) -> Option<MouseAct
             Some(MouseAction::DismissActions)
         };
     }
-    if let Some(action) = close_tab_hit(app, body_layout(area)[1], event) {
+    let parts = body_layout(area);
+    if let Some(action) = close_tab_hit(app, parts[1], event) {
         return Some(action);
     }
     if let Some(target) = top_hit(app, area, event) {
@@ -1153,7 +1263,6 @@ pub fn mouse_action(app: &App, area: Rect, event: MouseEvent) -> Option<MouseAct
             TopFocus::Navigation(index) => navigation_action(app, index),
         };
     }
-    let parts = body_layout(area);
     if matches!(app.page, Page::Devices | Page::Configs)
         && parts[3].contains((event.column, event.row).into())
     {
@@ -1228,15 +1337,13 @@ pub fn draw_content(frame: &mut Frame, app: &App) {
     );
     if area.width < 34 || area.height < 12 {
         frame.render_widget(
-            Paragraph::new(if app.quit_confirmation {
-                if area.width < 26 {
-                    "Quit Flimru?\nEnter/Y Quit\nEsc/N Cancel"
-                } else {
-                    "Quit Flimru?\nEnter/Y Quit  Esc/N Cancel"
-                }
+            if app.quit_confirmation {
+                Paragraph::new(small_quit_text(area, app.running_count() > 0))
             } else {
-                "Enlarge the terminal to at least 34 × 12.\nCtrl+q opens quit confirmation."
-            })
+                Paragraph::new(
+                    "Enlarge the terminal to at least 34 × 12.\nCtrl+q opens quit confirmation.",
+                )
+            }
             .wrap(Wrap { trim: false }),
             area,
         );
@@ -1285,11 +1392,12 @@ pub fn draw_content(frame: &mut Frame, app: &App) {
     } else if app.running_count() > 0 {
         format!("{} running", app.running_count())
     } else {
-        format!(
-            "{} device{}",
-            app.devices.len(),
-            if app.devices.len() == 1 { "" } else { "s" }
-        )
+        let count = if app.show_incompatible {
+            app.devices.len()
+        } else {
+            app.devices.len() - app.incompatible_count()
+        };
+        format!("{} device{}", count, if count == 1 { "" } else { "s" })
     };
     let badge = format!("  {badge}");
     let header = Layout::horizontal([
@@ -1307,6 +1415,14 @@ pub fn draw_content(frame: &mut Frame, app: &App) {
                     " · Reloading"
                 } else if app.reload_input_drain_pending {
                     " · Finishing reload…"
+                } else if matches!(app.page, Page::Devices | Page::Configs)
+                    && flimru::project::is_builtin(&app.launch)
+                {
+                    if area.width < 54 {
+                        " · Built-in"
+                    } else {
+                        " · No launch.json"
+                    }
                 } else {
                     ""
                 },
@@ -1361,21 +1477,7 @@ pub fn draw_content(frame: &mut Frame, app: &App) {
             } else {
                 Style::default().fg(MUTED).bg(PANEL)
             };
-            frame.render_widget(Block::default().style(style), tab.rect);
-            let close = close_tab_action(app, index).is_some();
-            let content = Rect::new(
-                tab.rect.x,
-                tab.rect.y,
-                tab.rect.width.saturating_sub(u16::from(close)),
-                tab.rect.height,
-            );
-            frame.render_widget(
-                Paragraph::new(focused_label(&tab.label, focused)).style(style),
-                content,
-            );
-            if close {
-                frame.render_widget(Paragraph::new("×").style(style), tab_close_rect(&tab));
-            }
+            draw_session_tab(frame, app, index, tab, focused, style);
         }
     } else {
         for (index, (text, rect)) in navigation_tabs(parts[1]).into_iter().enumerate() {
@@ -1579,7 +1681,16 @@ pub fn draw_content(frame: &mut Frame, app: &App) {
     } else {
         match app.page {
             Page::Devices => {
-                if app.multi {
+                if app.show_incompatible || app.incompatible_count() > 0 {
+                    match (app.multi, app.show_incompatible) {
+                        (true, true) => " Space check · Enter next\n u hide incompatible",
+                        (true, false) => " Space check · Enter next\n u show incompatible",
+                        (false, true) => " ↑↓ select · Enter next\n u hide incompatible · / filter",
+                        (false, false) => {
+                            " ↑↓ select · Enter next\n u show incompatible · / filter"
+                        }
+                    }
+                } else if app.multi {
                     " Space check · Enter next\n Tab actions · / filter · m single"
                 } else if area.width < 60 {
                     " ↑↓ select · Enter next\n d diagnostics · Tab actions"
@@ -1588,10 +1699,28 @@ pub fn draw_content(frame: &mut Frame, app: &App) {
                 }
             }
             Page::Configs => {
-                if app.manual_reload_pending.is_some() {
-                    " Reloading configurations…\n Wait, then choose Run explicitly"
+                if app
+                    .worktrees
+                    .as_ref()
+                    .is_some_and(crate::worktree_picker::Worktrees::is_resolving_launch)
+                {
+                    " Checking worktrees… · Esc cancel"
+                } else if app.manual_reload_pending.is_some() {
+                    if app.has_linked_worktrees() {
+                        " Reloading configurations…\n Then choose a worktree"
+                    } else {
+                        " Reloading configurations…\n Wait, then choose Run explicitly"
+                    }
                 } else if app.reload_input_drain_pending {
-                    " Finishing reload…\n Choose Run when it appears"
+                    if app.has_linked_worktrees() {
+                        " Finishing reload…\n Choose Worktree when it appears"
+                    } else {
+                        " Finishing reload…\n Choose Run when it appears"
+                    }
+                } else if app.targets().is_empty() {
+                    " Esc back to select a device\n i details · r reload"
+                } else if app.launch.entries.is_empty() {
+                    " Enter / o custom run · Esc back\n i details · r reload"
                 } else if app.config_index == usize::MAX {
                     if app.availability_counts().2 > 0 {
                         " Checking selected availability\n ↑↓ choose · u unavailable · / filter"
@@ -1603,10 +1732,17 @@ pub fn draw_content(frame: &mut Frame, app: &App) {
                     .get(app.config_index)
                     .is_some_and(|entry| app.assessment(entry).runnable())
                 {
-                    " Enter run · i explain · Esc back\n u unavailable · / filter · r reload"
+                    if app.has_linked_worktrees() {
+                        " Enter worktree · o custom · Esc back\n u unavailable · / filter · r reload"
+                    } else {
+                        " Enter run · o custom · Esc back\n u unavailable · i explain · / filter · r reload"
+                    }
                 } else {
-                    " Enter explains · Esc back\n u unavailable · i details · / filter"
+                    " Enter explains · o custom · Esc back\n u unavailable · i details · / filter · r reload"
                 }
+            }
+            Page::Console if cfg!(unix) && app.active_session().is_some() && area.width >= 55 => {
+                " r reload · R restart · Esc stop · Ctrl+t detach\n Drag to copy · Ctrl+g actions"
             }
             Page::Console if app.active_session().is_some() => {
                 " r reload · R restart · Esc stop\n Drag to copy · Ctrl+g actions"
@@ -1623,12 +1759,8 @@ pub fn draw_content(frame: &mut Frame, app: &App) {
 }
 
 pub fn review_area(area: Rect) -> Rect {
-    Rect::new(
-        area.x,
-        area.y.saturating_add(3).min(area.bottom()),
-        area.width,
-        area.height.saturating_sub(3),
-    )
+    let y = body_layout(area)[2].y;
+    Rect::new(area.x, y, area.width, area.bottom().saturating_sub(y))
 }
 
 pub fn draw(frame: &mut Frame, app: &App) {
@@ -1682,8 +1814,11 @@ pub fn draw_overlays(frame: &mut Frame, app: &App) {
     if let Some(worktrees) = &app.worktrees {
         worktrees.draw(frame, &app.launch.workspace, &app.runs);
     }
+    if let Some(dialog) = &app.custom_run {
+        dialog.draw(frame, app);
+    }
     if app.quit_confirmation {
-        quit_overlay(frame, app);
+        quit_overlay(frame, app.running_count());
     }
 }
 
@@ -1748,7 +1883,14 @@ fn picker(frame: &mut Frame, app: &App, area: Rect) {
                     ]),
                     Line::from(vec![
                         Span::raw("   "),
-                        if let Some(source) = app.running_in_another_worktree(&device.id) {
+                        if let Some(platform) = app.platforms.incompatible(device) {
+                            Span::styled(
+                                format!("{platform} · incompatible"),
+                                Style::default().fg(Color::Yellow),
+                            )
+                        } else if let Some(source) =
+                            app.running_in_another_worktree(&device.id, &app.launch.workspace)
+                        {
                             Span::styled(
                                 format!(
                                     "{} · in use by {}",
@@ -1868,9 +2010,23 @@ fn picker(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, split[0], &mut state);
     if count == 0 {
         let empty = if app.page == Page::Devices {
-            "No devices yet.\nConnect a device or start an emulator.\nd · configuration diagnostics\nr · refresh"
+            if app.search.as_ref().is_some_and(|q| !q.is_empty()) {
+                "No matching devices.\nEsc clears the filter."
+            } else if !app.show_incompatible && app.incompatible_count() > 0 {
+                "No compatible devices.\nu · show incompatible devices\nr · refresh"
+            } else {
+                "No devices yet.\nConnect a device or start an emulator.\nd · configuration diagnostics\nr · refresh"
+            }
+        } else if app.launch.entries.is_empty() && flimru::project::is_builtin(&app.launch) {
+            if app.targets().is_empty() {
+                "No lib/main.dart.\nEsc · choose a device for a custom run\nOr add .vscode/launch.json."
+            } else {
+                "No lib/main.dart.\no · custom run with another entry\nOr add .vscode/launch.json."
+            }
+        } else if app.launch.entries.is_empty() && app.targets().is_empty() {
+            "Empty configurations array.\nEsc · choose a device for a custom run\nr · reload after adding a configuration"
         } else if app.launch.entries.is_empty() {
-            "Empty configurations array.\nAdd a configuration, then r reload.\ni · file warnings"
+            "Empty configurations array.\no · custom run\nr · reload after adding a configuration"
         } else if app.search.as_ref().is_some_and(|query| !query.is_empty()) {
             "No text-filter matches.\nEsc clears the filter.\nu · show unavailable"
         } else if app.availability_counts().2 > 0 {
@@ -1899,7 +2055,9 @@ fn picker(frame: &mut Frame, app: &App, area: Rect) {
                 Line::raw(format!("ID  {}", device.id)),
                 Line::raw(format!("Platform  {}", device.platform)),
                 Line::raw(""),
-                Line::raw(if device.available {
+                Line::raw(if app.platforms.incompatible(device).is_some() {
+                    "This project does not support this device's platform."
+                } else if device.available {
                     "Seen in the last successful discovery."
                 } else {
                     "This target is cached. You can launch it while discovery is still running."
@@ -1911,7 +2069,11 @@ fn picker(frame: &mut Frame, app: &App, area: Rect) {
                     "Click ☆ or press f to save as a favorite."
                 }),
                 Line::raw(""),
-                Line::raw("Enter → choose configuration"),
+                Line::raw(if app.platforms.incompatible(device).is_some() {
+                    "u → hide incompatible devices"
+                } else {
+                    "Enter → choose configuration"
+                }),
             ]
         } else {
             vec![
@@ -2230,18 +2392,27 @@ fn help_overlay(frame: &mut Frame, app: &App) {
         "Query editing\nType / paste: query text\nEnter: read matches\nEsc: stop editing\nCtrl+s: edit query\nCtrl+p menu · Ctrl+g top\nProcess controls: Actions\nCtrl+q quit · any key closes"
     } else if app.reviewing() {
         "Ctrl+g top · Ctrl+p menu\nCtrl+b/f tabs · Ctrl+d pick\nCtrl+n add · Ctrl+w close\nCtrl+s edit · n/N matches\nf filter · i source\nr refresh · Esc resume\nProcess controls: Actions\nCtrl+q quit · any key closes"
+    } else if app.page == Page::Configs {
+        "Enter run · o custom run\ni explain · u unavailable\n/ filter · r reload\nEsc back to devices\nCtrl+g top · Ctrl+p menu\nCtrl+n add · Ctrl+b/f tabs\nCtrl+q quit\nAny key / click closes help"
+    } else if app.page == Page::Devices && (app.show_incompatible || app.incompatible_count() > 0) {
+        "Enter choose · f favorite\nu toggle incompatible\n/ filter · r refresh\nm multi · Space check\nCtrl+g top · Ctrl+p menu\nCtrl+n add · Ctrl+b/f tabs\nCtrl+q quit\nAny key / click closes help"
     } else {
         "Ctrl+g top · ←→ Enter select\nCtrl+w close ended tab\nCtrl+p menu · Ctrl+n add\nCtrl+b/f switch consoles\nCtrl+d devices · Ctrl+x stop\nCtrl+a slow · Ctrl+e select\nCtrl+q quit · Esc return\nAny key / click: close"
     };
+    let title = if cfg!(unix) && width >= 40 {
+        " Keyboard and mouse · Ctrl+t detach "
+    } else {
+        " Keyboard and mouse "
+    };
     frame.render_widget(
         Paragraph::new(text)
-            .block(panel(" Keyboard and mouse ".into()))
+            .block(panel(title.into()))
             .wrap(Wrap { trim: false }),
         modal,
     );
 }
 
-fn quit_overlay(frame: &mut Frame, app: &App) {
+fn quit_overlay(frame: &mut Frame, running: usize) {
     let (modal, quit, cancel) = quit_modal(frame.area());
     frame.render_widget(Clear, modal);
     frame.render_widget(panel(" Quit Flimru? ".into()), modal);
@@ -2249,9 +2420,13 @@ fn quit_overlay(frame: &mut Frame, app: &App) {
         horizontal: 2,
         vertical: 1,
     });
-    let message = if app.running_count() > 1 {
+    let message = if cfg!(unix) && running > 1 {
+        "All active Flutter sessions will stop.\nCtrl+t detaches and keeps them running."
+    } else if cfg!(unix) && running == 1 {
+        "The active Flutter session will stop.\nCtrl+t detaches and keeps it running."
+    } else if running > 1 {
         "All active Flutter sessions will be stopped."
-    } else if app.running_count() == 1 {
+    } else if running == 1 {
         "The active Flutter session will be stopped."
     } else {
         "Close the launcher?"
@@ -2260,7 +2435,12 @@ fn quit_overlay(frame: &mut Frame, app: &App) {
         Paragraph::new(message)
             .style(Style::default().fg(MUTED))
             .wrap(Wrap { trim: false }),
-        Rect::new(inner.x, inner.y, inner.width, 2),
+        Rect::new(
+            inner.x,
+            inner.y,
+            inner.width,
+            quit.y.saturating_sub(inner.y),
+        ),
     );
     frame.render_widget(
         Paragraph::new("[ Quit ]").style(Style::default().fg(Color::Yellow)),
@@ -2431,11 +2611,11 @@ mod tests {
             assert!(row_text(terminal.backend().buffer(), nav, nav.y).contains("1○"));
             for (index, tab) in session_tabs(&app, nav).iter().enumerate() {
                 assert_eq!(
-                    mouse_action(&app, area, click(tab.rect.x + 1, nav.y)),
+                    mouse_action(&app, area, click(tab.x + 1, nav.y)),
                     Some(MouseAction::SwitchConsole(index))
                 );
                 assert_eq!(
-                    mouse_action(&app, area, click(tab.rect.right() - 1, nav.y)),
+                    mouse_action(&app, area, click(tab.right() - 1, nav.y)),
                     Some(MouseAction::CloseConsole(index))
                 );
             }
@@ -2459,6 +2639,19 @@ mod tests {
     }
 
     #[test]
+    fn narrow_tab_title_keeps_both_device_and_flavor_when_they_fit() {
+        assert_eq!(
+            fit_tab_title("Pixel 9 Pro", "staging", 14),
+            "Pixel… · stag…"
+        );
+        assert_eq!(
+            fit_tab_title("iPhone 17 Pro", "staging", 23),
+            "iPhone 17 Pro · staging"
+        );
+        assert_eq!(fit_tab_title("Demo phone", "", 16), "Demo phone");
+    }
+
+    #[test]
     fn all_eight_session_tabs_and_close_targets_fit_without_overlap() {
         let mut app = crate::tests::app();
         let mut device = app.devices[0].clone();
@@ -2474,24 +2667,27 @@ mod tests {
                 )
             })
             .collect();
-        for (width, height) in [(34, 12), (52, 18), (76, 24), (120, 40), (191, 45)] {
+        for (width, height) in [(34, 12), (34, 13), (52, 18), (76, 24), (120, 40), (191, 45)] {
             let area = Rect::new(0, 0, width, height);
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             for page in [Page::Devices, Page::Configs, Page::Console] {
                 app.page = page;
                 terminal.draw(|frame| draw(frame, &app)).unwrap();
-                let tabs = session_tabs(&app, body_layout(area)[1]);
+                let strip = body_layout(area)[1];
+                let tabs = session_tabs(&app, strip);
                 assert_eq!(tabs.len(), 8);
                 for (index, tab) in tabs.iter().enumerate() {
-                    assert!(tab.rect.width >= 4 && tab.rect.right() <= width);
+                    assert_eq!(tab.height, 1);
+                    assert!(tab.width >= 4 && tab.right() <= width);
+                    assert!(tab.bottom() <= strip.bottom());
                     for other in &tabs[index + 1..] {
-                        assert!(tab.rect.intersection(other.rect).is_empty());
+                        assert!(tab.intersection(*other).is_empty());
                     }
                     assert_eq!(
-                        mouse_action(&app, area, click(tab.rect.x + 1, tab.rect.y)),
+                        mouse_action(&app, area, click(tab.x + 1, tab.y)),
                         Some(MouseAction::SwitchConsole(index))
                     );
-                    let close = tab_close_rect(tab);
+                    let close = tab_close_rect(*tab);
                     assert_eq!(
                         terminal.backend().buffer()[(close.x, close.y)].symbol(),
                         "×"
@@ -2501,7 +2697,7 @@ mod tests {
                         Some(MouseAction::CloseConsole(index))
                     );
                     assert_eq!(
-                        terminal.backend().buffer()[(tab.rect.x + 1, tab.rect.y)].symbol(),
+                        terminal.backend().buffer()[(tab.x + 1, tab.y)].symbol(),
                         (index + 1).to_string()
                     );
                 }
@@ -2539,7 +2735,7 @@ mod tests {
                         }
                         TopFocus::Navigation(index) => {
                             if has_session_tabs(&app) {
-                                session_tabs(&app, parts[1])[index].rect
+                                session_tabs(&app, parts[1])[index]
                             } else {
                                 navigation_tabs(parts[1])[index].1
                             }
@@ -2706,6 +2902,7 @@ mod tests {
                 name: format!("Device #{index}"),
                 platform: "android".into(),
                 available: true,
+                modes: Default::default(),
                 favorite: false,
             })
             .collect();
@@ -2755,6 +2952,7 @@ mod tests {
                 name: format!("Device #{index}"),
                 platform: "android".into(),
                 available: true,
+                modes: Default::default(),
                 favorite: false,
             })
             .collect();
@@ -2859,6 +3057,38 @@ mod tests {
                     .iter()
                     .any(|control| control.action == MouseAction::Quit)
             );
+        }
+    }
+
+    #[test]
+    fn quit_confirmation_shows_stop_and_detach_even_at_minimum_size() {
+        for running in [1, 2] {
+            let mut terminal = Terminal::new(TestBackend::new(34, 12)).unwrap();
+            terminal.draw(|frame| quit_overlay(frame, running)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let text = (0..12)
+                .map(|y| row_text(buffer, *buffer.area(), y))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if cfg!(unix) {
+                assert!(text.contains("will stop"), "{text}");
+                assert!(text.contains("Ctrl+t detaches"), "{text}");
+                assert!(text.contains("running."), "{text}");
+            } else {
+                assert!(text.contains("stopped."), "{text}");
+            }
+        }
+        let tiny = Rect::new(0, 0, 18, 3);
+        let (quit, _) = small_exit_buttons(tiny).unwrap();
+        let message = small_quit_text(tiny, true);
+        let visible = message
+            .lines()
+            .take(usize::from(quit.y))
+            .collect::<Vec<_>>();
+        assert!(visible.iter().all(|line| line.len() <= tiny.width as usize));
+        assert_eq!(visible[0], "Quit stops all");
+        if cfg!(unix) {
+            assert_eq!(visible[1], "Ctrl+t detaches");
         }
     }
 
@@ -3050,6 +3280,7 @@ mod tests {
                     name: "Selected phone 界".into(),
                     platform: "ios".into(),
                     available: true,
+                    modes: Default::default(),
                     favorite: false,
                 });
                 let raw = r#"{"configurations":[{"name":"Stable 界 é"},{"name":"Other"}]}"#;
@@ -3326,6 +3557,7 @@ mod tests {
                     name: "Selected phone 界".into(),
                     platform: "ios".into(),
                     available: true,
+                    modes: Default::default(),
                     favorite: false,
                 });
                 app.show_unavailable = !matches!(
