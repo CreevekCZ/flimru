@@ -1641,7 +1641,18 @@ fn pre_launch_tasks_share_the_console_and_block_flutter_on_failure() {
     eventually(&mut tui, |tui| {
         cli(tui, root, &["inspect", failed])["state"] == "ended"
     });
+    tui.until("Failed: Error: preLaunchTask");
+    let summary = cli(&mut tui, root, &["inspect", failed]);
+    let mcp_log = mcp.call(&mut tui, "flimru_logs", json!({"id":failed}));
+    assert_eq!(mcp_log["error_summary"], summary["error_summary"]);
+    assert!(
+        mcp_log["error_summary"]
+            .as_str()
+            .unwrap()
+            .contains("'must fail' failed")
+    );
     let output = while_draining(&mut tui, || shell(root, &["logs", failed]));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Run failed: Error: preLaunchTask"));
     let log = succeeded(output);
     assert!(log.contains("task failed here"));
     assert!(log.contains("preLaunchTask 'must fail' failed"));

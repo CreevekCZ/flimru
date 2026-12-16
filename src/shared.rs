@@ -213,6 +213,8 @@ struct Logs {
     page: session_log::LogPage,
     state: RunState,
     outcome: Option<String>,
+    #[serde(default)]
+    error_summary: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,6 +326,7 @@ fn cli(client: &Client, action: CliAction) -> Result<()> {
 fn cli_logs(client: &Client, id: String, follow: bool) -> Result<()> {
     let mut cursor = 0;
     let mut until = None;
+    let mut showed_error = false;
     let mut stdout = io::stdout().lock();
     loop {
         let logs: Logs = serde_json::from_value(client.request(Request::Logs {
@@ -332,6 +335,10 @@ fn cli_logs(client: &Client, id: String, follow: bool) -> Result<()> {
             limit: session_log::MAX_READ,
             until,
         })?)?;
+        if !showed_error && let Some(summary) = &logs.error_summary {
+            eprintln!("Run failed: {summary}");
+            showed_error = true;
+        }
         if logs.page.truncated {
             eprintln!("Some earlier console output is outside the retained history.");
         }
@@ -439,6 +446,7 @@ impl App {
                     page: log.read(cursor, limit, until),
                     state: run_state(run),
                     outcome: run.outcome.clone(),
+                    error_summary: run.error_summary.clone(),
                 })?)
             }
             Request::Control { id, control } => {
@@ -703,6 +711,7 @@ fn summary(run: &Run, instance: &str) -> Value {
         "device": device_json(&run.device),
         "state": run_state(run),
         "outcome": run.outcome,
+        "error_summary": run.error_summary,
         "controls": controls,
         "animation_state": run.session.as_ref().map(|session| session.animations.label()),
         "workspace": run.launch_source.as_ref().and_then(|source| source.workspace.to_str()),

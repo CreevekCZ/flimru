@@ -1204,6 +1204,49 @@ pub fn console_scrollbar_area(area: Rect) -> Rect {
     )
 }
 
+fn console_summary(app: &App) -> Option<&str> {
+    match app.page {
+        Page::Console => app.runs.get(app.active_run),
+        Page::LastLog => app.last_session.as_ref(),
+        _ => None,
+    }
+    .and_then(|run| run.error_summary.as_deref())
+}
+
+pub fn failure_body(area: Rect, summary: Option<&str>) -> Rect {
+    let Some(summary) = summary else {
+        return area;
+    };
+    let width = usize::from(area.width.max(1));
+    let height = summary
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
+            (Line::raw(line).width() + if index == 0 { 8 } else { 0 })
+                .div_ceil(width)
+                .max(1)
+        })
+        .sum::<usize>()
+        .min(3) as u16;
+    let height = height.min(area.height.saturating_sub(1));
+    Rect::new(
+        area.x,
+        area.y.saturating_add(height),
+        area.width,
+        area.height - height,
+    )
+}
+
+pub fn console_viewport(app: &App, area: Rect) -> Rect {
+    failure_body(console_content_area(area), console_summary(app))
+}
+
+pub fn console_track(app: &App, area: Rect) -> Rect {
+    let body = console_viewport(app, area);
+    let track = console_scrollbar_area(area);
+    Rect::new(track.x, body.y, track.width, body.height)
+}
+
 pub fn mouse_action(app: &App, area: Rect, event: MouseEvent) -> Option<MouseAction> {
     if !matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
         return None;
@@ -1315,7 +1358,7 @@ pub fn mouse_action(app: &App, area: Rect, event: MouseEvent) -> Option<MouseAct
             })
         }
         Page::Console | Page::LastLog => {
-            let track = console_scrollbar_area(area);
+            let track = console_track(app, area);
             track
                 .contains((event.column, event.row).into())
                 .then_some(MouseAction::ConsoleScroll(
@@ -1504,6 +1547,7 @@ pub fn draw_content(frame: &mut Frame, app: &App) {
                     screen,
                     run.scrollback(),
                     run.outcome.as_ref().map(|_| run.offset),
+                    run.error_summary.as_deref(),
                     parts[2],
                     &format!(
                         " {}{} · {}{} ",
@@ -1558,6 +1602,7 @@ pub fn draw_content(frame: &mut Frame, app: &App) {
                     parser.screen(),
                     app.last_log_scrollback,
                     Some(app.last_log_offset),
+                    console_summary(app),
                     parts[2],
                     &format!(
                         " Last console · {}{} ",
@@ -1573,7 +1618,7 @@ pub fn draw_content(frame: &mut Frame, app: &App) {
 
     if matches!(app.page, Page::Console | Page::LastLog)
         && let Some(selection) = &app.selection
-        && selection.viewport == console_content_area(area)
+        && selection.viewport == console_viewport(app, area)
         && selection.has_range()
     {
         let lines: Vec<_> = selection
@@ -1592,7 +1637,7 @@ pub fn draw_content(frame: &mut Frame, app: &App) {
                     .track_symbol(Some("│"))
                     .thumb_symbol("█")
                     .style(Style::default().fg(if max > 0 { ACCENT } else { MUTED })),
-                console_scrollbar_area(area),
+                console_track(app, area),
                 &mut scrollbar,
             );
         }
@@ -2171,6 +2216,7 @@ fn console(
     screen: &vt100::Screen,
     scrollback_len: usize,
     snapshot_offset: Option<usize>,
+    error_summary: Option<&str>,
     area: Rect,
     title: &str,
 ) {
@@ -2180,19 +2226,33 @@ fn console(
         if offset > 0 { " · scrollback " } else { "" }
     ));
     let inner = block.inner(area);
-    let content = Rect::new(
+    let available = Rect::new(
         inner.x,
         inner.y,
         inner.width.saturating_sub(1),
         inner.height,
     );
+    let content = failure_body(available, error_summary);
     let track = Rect::new(
         inner.right().saturating_sub(1),
-        inner.y,
+        content.y,
         inner.width.min(1),
-        inner.height,
+        content.height,
     );
     frame.render_widget(block, area);
+    if let Some(summary) = error_summary {
+        frame.render_widget(
+            Paragraph::new(format!("Failed: {summary}"))
+                .wrap(ratatui::widgets::Wrap { trim: true })
+                .style(Style::default().fg(Color::Rgb(255, 128, 142))),
+            Rect::new(
+                available.x,
+                available.y,
+                available.width,
+                content.y - available.y,
+            ),
+        );
+    }
     let (rows, cols) = screen.size();
     let hidden_rows = if snapshot_offset.is_some() {
         rows.saturating_sub(content.height)
@@ -2505,7 +2565,17 @@ mod tests {
         parser.process(b"\x1b[1;3;4;31;44mRED\x1b[0m plain\r\n\x1b[38;5;208mINDEX\x1b[0m\r\n\x1b[38;2;12;200;99mRGB\x1b[0m\r\nWARNING: \x1b[35mcustom\x1b[0m body");
         let mut terminal = Terminal::new(TestBackend::new(64, 7)).unwrap();
         terminal
-            .draw(|frame| console(frame, parser.screen(), 0, None, frame.area(), " Test "))
+            .draw(|frame| {
+                console(
+                    frame,
+                    parser.screen(),
+                    0,
+                    None,
+                    None,
+                    frame.area(),
+                    " Test ",
+                )
+            })
             .unwrap();
         let buffer = terminal.backend().buffer();
         let red = &buffer[(1, 1)];
@@ -2530,7 +2600,17 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(64, 5)).unwrap();
         for snapshot in [None, Some(0)] {
             terminal
-                .draw(|frame| console(frame, parser.screen(), 0, snapshot, frame.area(), " Test "))
+                .draw(|frame| {
+                    console(
+                        frame,
+                        parser.screen(),
+                        0,
+                        snapshot,
+                        None,
+                        frame.area(),
+                        " Test ",
+                    )
+                })
                 .unwrap();
             assert_eq!(
                 terminal.backend().buffer()[(1, 1)].fg,
@@ -3136,7 +3216,17 @@ mod tests {
             parser.screen_mut().set_scrollback(0);
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
-                .draw(|frame| console(frame, parser.screen(), scrollback_len, None, body, " Test "))
+                .draw(|frame| {
+                    console(
+                        frame,
+                        parser.screen(),
+                        scrollback_len,
+                        None,
+                        None,
+                        body,
+                        " Test ",
+                    )
+                })
                 .unwrap();
             assert_eq!(
                 terminal.backend().buffer()[(track.x, track.bottom() - 1)].symbol(),
@@ -3144,7 +3234,17 @@ mod tests {
             );
             parser.screen_mut().set_scrollback(scrollback_len);
             terminal
-                .draw(|frame| console(frame, parser.screen(), scrollback_len, None, body, " Test "))
+                .draw(|frame| {
+                    console(
+                        frame,
+                        parser.screen(),
+                        scrollback_len,
+                        None,
+                        None,
+                        body,
+                        " Test ",
+                    )
+                })
                 .unwrap();
             assert_eq!(
                 terminal.backend().buffer()[(track.x, track.y)].symbol(),
@@ -3172,7 +3272,17 @@ mod tests {
         let inner = panel(String::new()).inner(body);
         assert_eq!(inner.height, 8);
         terminal
-            .draw(|frame| console(frame, &snapshot, scrollback_len, Some(0), body, " Saved "))
+            .draw(|frame| {
+                console(
+                    frame,
+                    &snapshot,
+                    scrollback_len,
+                    Some(0),
+                    None,
+                    body,
+                    " Saved ",
+                )
+            })
             .unwrap();
         let visible = (inner.y..inner.bottom())
             .map(|y| row_text(terminal.backend().buffer(), inner, y))
@@ -3195,6 +3305,7 @@ mod tests {
                     &snapshot,
                     scrollback_len,
                     Some(virtual_offset),
+                    None,
                     body,
                     " Saved ",
                 )
@@ -3221,6 +3332,7 @@ mod tests {
                     &snapshot,
                     scrollback_len,
                     Some(0),
+                    None,
                     expanded_body,
                     " Saved ",
                 )

@@ -5,6 +5,7 @@ pub mod console_search;
 mod console_style;
 mod custom_run;
 pub mod export_dialog;
+mod failure_summary;
 mod runs;
 mod selection;
 #[cfg(unix)]
@@ -813,7 +814,7 @@ impl App {
         let area = frame.area();
         let viewport = ui::console_content_area(area);
         for run in &mut self.runs {
-            run.prepare(viewport.height);
+            run.prepare(ui::failure_body(viewport, run.error_summary.as_deref()).height);
             if area.width >= 34
                 && area.height >= 12
                 && let Some(session) = &mut run.session
@@ -822,7 +823,11 @@ impl App {
                 self.status = format!("Could not resize the Flutter console: {error}");
             }
         }
-        self.prepare_last_log(viewport.height);
+        let last_summary = self
+            .last_session
+            .as_ref()
+            .and_then(|run| run.error_summary.as_deref());
+        self.prepare_last_log(ui::failure_body(viewport, last_summary).height);
         ui::update_picker_viewport(self, area);
         ui::update_top_viewport(self, area);
         if self.actions_open {
@@ -2867,6 +2872,7 @@ impl App {
                 && !self.worktrees_open()
                 && running == 0
                 && self.runs.len() == 1
+                && (self.page != Page::Console || self.runs[0].error_summary.is_none())
                 && self.reviewed_source() != self.runs.first().map(|run| run.id)
             {
                 let mut run = self.runs.remove(0);
@@ -3196,7 +3202,7 @@ impl App {
                 KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End
             ) {
                 let area = ratatui::layout::Rect::new(0, 0, cols, rows);
-                let page = ui::console_content_area(area).height.max(1) as isize;
+                let page = ui::console_viewport(self, area).height.max(1) as isize;
                 if let Some(run) = self.runs.get_mut(self.active_run) {
                     match key.code {
                         KeyCode::PageUp => run.scroll(page),
@@ -3232,7 +3238,7 @@ impl App {
         }
         if self.page == Page::LastLog {
             let area = ratatui::layout::Rect::new(0, 0, cols, rows);
-            let page = usize::from(ui::console_content_area(area).height.max(1));
+            let page = usize::from(ui::console_viewport(self, area).height.max(1));
             match key.code {
                 KeyCode::PageUp => self.last_log_offset = self.last_log_offset.saturating_add(page),
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -3635,7 +3641,7 @@ impl App {
         if self.console_ui_owned() {
             return;
         }
-        let content = ui::console_content_area(area);
+        let content = ui::console_viewport(self, area);
         self.prepare_last_log(content.height);
         if area.width < 34 || area.height < 12 {
             return;
@@ -3788,7 +3794,7 @@ impl App {
             }
             return Ok(false);
         }
-        let content = ui::console_content_area(area);
+        let content = ui::console_viewport(self, area);
         if self
             .selection
             .as_ref()
@@ -4300,7 +4306,7 @@ impl App {
                 if self.console_ui_owned() {
                     return Ok(false);
                 }
-                let track = ui::console_scrollbar_area(area);
+                let track = ui::console_track(self, area);
                 self.begin_scrollbar_drag(track.y.saturating_add(row), track);
                 return Ok(false);
             }

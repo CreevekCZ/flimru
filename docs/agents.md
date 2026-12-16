@@ -48,7 +48,9 @@ existing owner. You can still inspect, control or attach to a live session.
 Reuse a matching session. Pass the exact device ID and launch name, or use the
 one-based `config_index` (`--config-index` in the CLI) for duplicate names.
 Save the session ID and pass the returned `cursor` on the next log read.
-Check logs for Flutter's reload or restart result.
+Check logs for Flutter's reload or restart result. Failed runs include
+`error_summary` in session and MCP log responses. `flimru session logs`
+prints the summary to stderr and writes the transcript to stdout.
 
 `flimru_targets` and `flimru session targets` hide devices on unsupported
 project platforms by default, including favorites. For diagnostics, pass

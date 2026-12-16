@@ -41,6 +41,7 @@ pub struct Run {
     pub ended_log: Option<flimru::session_log::SessionLog>,
     pub scrollback_len: usize,
     pub outcome: Option<String>,
+    pub error_summary: Option<String>,
     pub offset: usize,
     view_rows: u16,
 }
@@ -94,6 +95,7 @@ impl Run {
             ended_log: None,
             scrollback_len: 0,
             outcome: None,
+            error_summary: None,
             offset: 0,
             view_rows: 1,
         }
@@ -130,6 +132,7 @@ impl Run {
             ended_log,
             scrollback_len: 0,
             outcome: Some(format!("failed: {message}")),
+            error_summary: Some(crate::failure_summary::summarize("", &diagnostic)),
             offset: 0,
             view_rows: rows,
         }
@@ -226,16 +229,27 @@ impl Run {
             return false;
         };
         let revision = session.visual_revision;
-        let outcome = match session.tick_with_budget(std::time::Duration::from_millis(1)) {
-            Ok(Some(status)) => Some(status.to_string()),
+        let completion = match session.tick_with_budget(std::time::Duration::from_millis(1)) {
+            Ok(Some(status)) => Some((status.to_string(), !status.success())),
             Ok(None) => None,
-            Err(error) => Some(format!("error: {error:#}")),
+            Err(error) => Some((format!("error: {error:#}"), true)),
         };
         let changed = revision != session.visual_revision;
-        if let Some(outcome) = outcome {
+        if let Some((outcome, failed)) = completion {
             #[cfg(unix)]
             {
                 self.ended_log = Some(session.take_log());
+            }
+            if failed && session.stop_requested.is_none() {
+                #[cfg(unix)]
+                let text = self
+                    .ended_log
+                    .as_ref()
+                    .map(|log| log.read(None, flimru::session_log::MAX_READ, None).text)
+                    .unwrap_or_default();
+                #[cfg(not(unix))]
+                let text = session.parser.screen().contents();
+                self.error_summary = Some(crate::failure_summary::summarize(&text, &outcome));
             }
             self.offset = session.parser.screen().scrollback();
             self.scrollback_len = session.scrollback_len;

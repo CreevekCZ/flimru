@@ -173,7 +173,7 @@ fn tools() -> [Value; 5] {
         ),
         tool(
             "flimru_sessions",
-            "Check for reusable sessions first. List live and retained ended sessions or inspect one by ID. Use worktrees[].selector for a different checkout even when no runs exist. Check state, exit outcome and control availability. A null control reason means available.",
+            "Check for reusable sessions first. List live and retained ended sessions or inspect one by ID. Use worktrees[].selector for a different checkout even when no runs exist. Check state, exit outcome, error_summary and control availability. A null control reason means available.",
             json!({"id": id()}),
             &[],
             true,
@@ -195,7 +195,7 @@ fn tools() -> [Value; 5] {
         ),
         tool(
             "flimru_logs",
-            "Read bounded plain-text console output and the run state. Omit cursor for recent output, use 0 for the earliest retained output, or pass the previous cursor for later output. A truncated result indicates omitted earlier output. Call again for more data.",
+            "Read bounded plain-text console output, run state and any error_summary. Omit cursor for recent output, use 0 for the earliest retained output, or pass the previous cursor for later output. A truncated result indicates omitted earlier output. Call again for more data.",
             json!({
                 "id": id(),
                 "cursor": {"type": "integer", "minimum": 0, "description": "Byte cursor returned by the preceding read of this session."},

@@ -404,7 +404,9 @@ to Android devices. Helpers are enabled only when both scripts are present.
 Set `preLaunchTask` to a label in the selected checkout's `.vscode/tasks.json`
 or use `${defaultBuildTask}` with one task marked as the default build task.
 Flimru runs the task once per launch, before Flutter, and shows its output in
-the same console. A failed task or dependency prevents Flutter from starting.
+the same console. A failed task or dependency prevents Flutter from starting. When a run fails,
+its console shows the main error above the transcript. When Flimru cannot
+identify a specific error, it shows the last few relevant lines.
 
 On Unix, Flimru supports version `2.0.0` JSONC catalogs, foreground `shell` and
 `process` tasks, and dependency-only tasks. Dependencies run in parallel by
