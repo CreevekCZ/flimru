@@ -497,6 +497,7 @@ fn session_send_restart_preserves_and_restores_the_selected_animation_speed() {
     let service = Service::new(true);
     let mut session = flimru::session::Session::start(
         &flimru::tool::RunCommand {
+            tasks: Default::default(),
             capture_vm_service: false,
             hot_capabilities: flimru::batch_commands::HotCapabilities::Supported,
             executable: "/bin/sh".into(),

@@ -60,12 +60,16 @@ pub fn assess_with_catalog(
             "cwd is not an existing directory. Correct cwd or create the directory.",
         ));
     }
-    if config.pre_launch_task.is_some() {
-        assessment.reasons.push(Diagnostic::new(
-            "preLaunchTask",
-            "preLaunchTask is unsupported. Run the task yourself, then remove this field.",
-        ));
-    } else if config.flutter_args("selected-device").is_err() {
+    let tasks = match tool.pre_launch_tasks(config) {
+        Ok(tasks) => tasks,
+        Err(error) => {
+            assessment
+                .reasons
+                .push(Diagnostic::new("preLaunchTask", format!("{error:#}")));
+            Default::default()
+        }
+    };
+    if config.flutter_args("selected-device").is_err() {
         assessment.reasons.push(Diagnostic::new("arguments", "Invalid Flutter arguments. Check device flag values and conflicting debug/profile/release modes."));
     }
     if targets.len() > 1 && !config.needs_device() {
@@ -149,7 +153,7 @@ pub fn assess_with_catalog(
             targets.iter().map(|device| device.id.as_str()).collect()
         };
         for id in ids {
-            match tool.plan(config, id, ownit) {
+            match tool.plan_with_tasks(config, id, ownit, tasks.clone()) {
                 Ok(plan) if !targets.is_empty() => assessment.plans.push(plan),
                 Ok(_) => {}
                 Err(_) => {

@@ -68,6 +68,9 @@ struct Options {
     #[cfg(unix)]
     #[arg(long, hide = true)]
     session_owner: Option<PathBuf>,
+    #[cfg(unix)]
+    #[arg(long, hide = true)]
+    internal_pre_launch_plan: Option<PathBuf>,
     /// Validate the launch catalog and SDK resolution without running Flutter.
     #[arg(long)]
     check: bool,
@@ -485,6 +488,10 @@ impl Settings {
 
 fn main() -> Result<()> {
     let options = Options::parse();
+    #[cfg(unix)]
+    if let Some(path) = options.internal_pre_launch_plan {
+        return flimru::tasks::run_launch(&path);
+    }
     #[cfg(unix)]
     if let Some(command) = options.command {
         return shared::run(command);
@@ -4997,6 +5004,7 @@ mod tests {
         let mut app = reload_test_app(r#"{"configurations":[{"name":"Live original"}]}"#);
         let session = Session::start(
             &flimru::tool::RunCommand {
+                tasks: Default::default(),
                 capture_vm_service: false,
                 hot_capabilities: flimru::batch_commands::HotCapabilities::Supported,
                 executable: "/bin/sh".into(),
@@ -5073,6 +5081,7 @@ mod tests {
         let mut app = reload_test_app(&raw);
         let session = Session::start(
             &flimru::tool::RunCommand {
+                tasks: Default::default(),
                 capture_vm_service: false,
                 hot_capabilities: flimru::batch_commands::HotCapabilities::Supported,
                 executable: "/bin/sh".into(),
@@ -5238,6 +5247,7 @@ mod tests {
                 name.into(),
                 Session::start(
                     &flimru::tool::RunCommand {
+                        tasks: Default::default(),
                         capture_vm_service: false,
                         hot_capabilities: flimru::batch_commands::HotCapabilities::Supported,
                         executable: "/bin/sh".into(),
@@ -5319,6 +5329,7 @@ mod tests {
         let device = app.devices[0].clone();
         let session = Session::start(
             &flimru::tool::RunCommand {
+                tasks: Default::default(),
                 capture_vm_service: false,
                 hot_capabilities: flimru::batch_commands::HotCapabilities::Supported,
                 executable: "/bin/sh".into(),
@@ -6288,6 +6299,7 @@ mod tests {
             Arc::new(LaunchFile::parse(&raw, &workspace.join("launch.json"), &workspace).unwrap());
         let session = Session::start(
             &flimru::tool::RunCommand {
+                tasks: Default::default(),
                 capture_vm_service: false,
                 hot_capabilities: flimru::batch_commands::HotCapabilities::Supported,
                 executable: "/bin/sh".into(),
@@ -6806,6 +6818,7 @@ mod tests {
         );
         let session = Session::start(
             &flimru::tool::RunCommand {
+                tasks: Default::default(),
                 capture_vm_service: false,
                 hot_capabilities: flimru::batch_commands::HotCapabilities::Supported,
                 executable: "/bin/sh".into(),

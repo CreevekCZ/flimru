@@ -100,6 +100,8 @@ pub struct Session {
     // wait for its PTY to drain. Close both master handles before wait(),
     // since the reader has already been cancelled and joined by then.
     child: ReapOnDrop,
+    #[cfg(unix)]
+    _task_launch_file: Option<tempfile::NamedTempFile>,
     output: Receiver<Output>,
     reader: Option<JoinHandle<()>>,
     cancelled: Arc<AtomicBool>,
@@ -310,8 +312,28 @@ impl Session {
                 return Err(std::io::Error::last_os_error().into());
             }
         }
+        #[cfg(unix)]
+        let task_launch_file = if plan.tasks.is_empty() {
+            None
+        } else {
+            Some(
+                crate::tasks::TaskLaunch {
+                    tasks: &plan.tasks,
+                    executable: &plan.executable,
+                    args: &args,
+                    env: &plan.env,
+                }
+                .write()?,
+            )
+        };
         let mut command = CommandBuilder::new(&plan.executable);
         command.args(&args);
+        #[cfg(unix)]
+        if let Some(file) = &task_launch_file {
+            command = CommandBuilder::new(std::env::current_exe()?);
+            command.arg("--internal-pre-launch-plan");
+            command.arg(file.path());
+        }
         command.cwd(&plan.cwd);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
@@ -319,8 +341,10 @@ impl Session {
         command.env("CLICOLOR", "1");
         command.env("CLICOLOR_FORCE", "1");
         command.env("FORCE_COLOR", "3");
-        for (name, value) in &plan.env {
-            command.env(name, value);
+        if plan.tasks.is_empty() {
+            for (name, value) in &plan.env {
+                command.env(name, value);
+            }
         }
         let child = pair
             .slave
@@ -411,6 +435,8 @@ impl Session {
             master: pair.master,
             writer,
             child: ReapOnDrop(child),
+            #[cfg(unix)]
+            _task_launch_file: task_launch_file,
             output,
             reader: Some(reader_thread),
             cancelled,
@@ -746,6 +772,7 @@ mod tests {
     use super::*;
     fn command(script: &str) -> RunCommand {
         RunCommand {
+            tasks: Default::default(),
             capture_vm_service: false,
             hot_capabilities: crate::batch_commands::HotCapabilities::Supported,
             executable: "/bin/sh".into(),

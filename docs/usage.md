@@ -387,9 +387,7 @@ The supported variables are `${workspaceFolder}` (also
 `${workspaceRoot}`), `${workspaceFolderBasename}`, and `${env:NAME}`.
 Configurations containing unsupported variables are unavailable and their
 explanations identify the unsupported variable.
-Debugger breakpoints are not
-implemented. A non-empty `preLaunchTask` blocks that configuration because the
-launcher cannot execute the task. `customTool`, `customToolReplacesArgs`,
+Debugger breakpoints are not implemented. `customTool`, `customToolReplacesArgs`,
 `vmAdditionalArgs`, and `dartAdditionalArgs` are unsupported and block the
 configuration when supplied.
 
@@ -400,6 +398,27 @@ automatic adapter preserves `scripts/check_secrets.sh` for
 `--dart-define-from-file` and `scripts/run_mac_designed_for_ipad.sh` for My Mac
 (Designed for iPad) on Apple Silicon. Solana configurations are offered only
 to Android devices. Helpers are enabled only when both scripts are present.
+
+### Pre-launch tasks
+
+Set `preLaunchTask` to a label in the selected checkout's `.vscode/tasks.json`
+or use `${defaultBuildTask}` with one task marked as the default build task.
+Flimru runs the task once per launch, before Flutter, and shows its output in
+the same console. A failed task or dependency prevents Flutter from starting.
+
+On Unix, Flimru supports version `2.0.0` JSONC catalogs, foreground `shell` and
+`process` tasks, and dependency-only tasks. Dependencies run in parallel by
+default. Set `"dependsOrder": "sequence"` to run them in declaration order.
+Shared dependencies run once per launch. Task `options.cwd` defaults to the
+checkout and `options.env` overrides the task's inherited environment.
+Use the same variable substitutions as in `launch.json`. Shell tasks default to
+`/bin/sh -c`. You can specify a POSIX-compatible `options.shell` executable
+with arguments ending in `-c`. Process tasks keep argument boundaries.
+Shell arguments support shell expansion, such as `$NAME` from `options.env`.
+Use a single command string for scripts or a `{ "value": "...", "quoting":
+"strong" }` argument to pass shell syntax literally. Background tasks, problem matchers, task
+providers, platform overrides, and interactive variable substitutions are
+unsupported. Flimru reports unsupported execution settings before starting.
 
 State is stored as JSON in the platform configuration directory. If the file
 is corrupt, the launcher warns and disables persistence so the original file

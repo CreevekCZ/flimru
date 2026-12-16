@@ -1575,3 +1575,76 @@ fn detached_worktree_catalog_restores_origin_and_does_not_redirect_agent_runs() 
     attached.quit();
     assert_multi_children_reaped(origin);
 }
+
+#[test]
+fn pre_launch_tasks_share_the_console_and_block_flutter_on_failure() {
+    let project = multi_project();
+    let root = project.path();
+    std::fs::create_dir(root.join("task dir")).unwrap();
+    std::fs::write(
+        root.join(".vscode/launch.json"),
+        r#"{"configurations":[
+        {"name":"With setup","preLaunchTask":"${defaultBuildTask}"},
+        {"name":"With failure","preLaunchTask":"must fail"}
+    ]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".vscode/tasks.json"),
+        r#"{
+        // Comments and trailing commas use the same JSONC parser.
+        "version":"2.0.0",
+        "tasks":[
+            {"label":"prepare","type":"shell","command":"echo","args":["$TASK_VALUE"],
+             "options":{"cwd":"${workspaceFolder}/task dir","env":{"TASK_VALUE":"setup output"}}},
+            {"label":"left","type":"shell","options":{"cwd":"task dir"},
+             "command":"i=0; while [ ! -f marker ]; do i=$((i+1)); [ \"$i\" -le 50 ] || exit 9; sleep 0.02; done"},
+            {"label":"right","type":"process","command":"/usr/bin/touch","args":["marker"],
+             "options":{"cwd":"task dir"}},
+            {"label":"parallel","dependsOn":["left","right"]},
+            {"label":"verify","type":"process","command":"/bin/sh","args":["-c",
+              "test -f marker && printf '%s\\n' \"$1\"","--","argument with spaces"],
+             "options":{"cwd":"task dir"}},
+            {"label":"build","group":{"kind":"build","isDefault":true},
+             "dependsOrder":"sequence","dependsOn":["prepare","parallel","verify","prepare"]},
+            {"label":"must fail","type":"shell","command":"echo 'task failed here'; exit 7"},
+        ],
+    }"#,
+    )
+    .unwrap();
+    let mut tui = Terminal::start(root, &root.join("state.json"));
+    tui.until("Alpha");
+    let started = cli(
+        &mut tui,
+        root,
+        &["start", "--device", "alpha", "--config", "With setup"],
+    );
+    let id = started["id"].as_str().unwrap();
+    tui.until("argument with spaces");
+    let mut mcp = Mcp::connect(root);
+    let output = mcp.call(&mut tui, "flimru_logs", json!({"id":id,"cursor":0}));
+    let log = output["text"].as_str().unwrap();
+    assert_eq!(log.matches("setup output").count(), 1);
+    assert!(log.find("setup output").unwrap() < log.find("argument with spaces").unwrap());
+    assert!(log.find("argument with spaces").unwrap() < log.find("READY:alpha").unwrap());
+    cli(&mut tui, root, &["stop", id]);
+    eventually(&mut tui, |tui| {
+        cli(tui, root, &["inspect", id])["state"] == "ended"
+    });
+    let before = std::fs::read(root.join("session.log")).unwrap();
+    let failed = mcp.call(
+        &mut tui,
+        "flimru_start",
+        json!({"device":"alpha","config":"With failure"}),
+    );
+    let failed = failed["id"].as_str().unwrap();
+    eventually(&mut tui, |tui| {
+        cli(tui, root, &["inspect", failed])["state"] == "ended"
+    });
+    let output = while_draining(&mut tui, || shell(root, &["logs", failed]));
+    let log = succeeded(output);
+    assert!(log.contains("task failed here"));
+    assert!(log.contains("preLaunchTask 'must fail' failed"));
+    assert_eq!(std::fs::read(root.join("session.log")).unwrap(), before);
+    tui.quit();
+}

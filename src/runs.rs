@@ -51,7 +51,14 @@ impl Run {
     fn fingerprint(plan: &flimru::tool::RunCommand) -> u64 {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hash = DefaultHasher::new();
-        (&plan.executable, &plan.cwd, &plan.args, &plan.env).hash(&mut hash);
+        (
+            &plan.executable,
+            &plan.cwd,
+            &plan.args,
+            &plan.env,
+            &plan.tasks,
+        )
+            .hash(&mut hash);
         hash.finish()
     }
 

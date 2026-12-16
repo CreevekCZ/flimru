@@ -79,6 +79,24 @@ pub struct LaunchFile {
     pub file_warnings: Vec<String>,
 }
 
+pub(crate) fn parse_jsonc(raw: &str, path: &Path) -> Result<Value> {
+    // VS Code JSONC permits comments and trailing commas, but not the other
+    // loose JavaScript-like syntax accepted by this parser's defaults.
+    parse_to_serde_value(
+        raw.trim_start_matches('\u{feff}'),
+        &ParseOptions {
+            allow_comments: true,
+            allow_trailing_commas: true,
+            allow_loose_object_property_names: false,
+            allow_missing_commas: false,
+            allow_single_quoted_strings: false,
+            allow_hexadecimal_numbers: false,
+            allow_unary_plus_numbers: false,
+        },
+    )
+    .with_context(|| format!("Invalid JSONC in {}", path.display()))
+}
+
 impl LaunchFile {
     pub fn load(path: &Path, workspace: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
@@ -87,21 +105,7 @@ impl LaunchFile {
     }
 
     pub fn parse(raw: &str, path: &Path, workspace: &Path) -> Result<Self> {
-        // VS Code JSONC permits comments and trailing commas, but not the other
-        // loose JavaScript-like syntax accepted by this parser's defaults.
-        let value: Value = parse_to_serde_value(
-            raw.trim_start_matches('\u{feff}'),
-            &ParseOptions {
-                allow_comments: true,
-                allow_trailing_commas: true,
-                allow_loose_object_property_names: false,
-                allow_missing_commas: false,
-                allow_single_quoted_strings: false,
-                allow_hexadecimal_numbers: false,
-                allow_unary_plus_numbers: false,
-            },
-        )
-        .with_context(|| format!("Invalid JSONC in {}", path.display()))?;
+        let value = parse_jsonc(raw, path)?;
         let root = value
             .as_object()
             .context("launch.json must contain a JSON object")?;
@@ -202,11 +206,6 @@ impl LaunchConfig {
     }
 
     pub fn flutter_args(&self, selected_device: &str) -> Result<Vec<String>> {
-        if self.pre_launch_task.is_some() {
-            bail!(
-                "preLaunchTask is not supported. Run the task yourself and remove preLaunchTask from a dedicated launch configuration."
-            );
-        }
         ensure!(
             !selected_device.trim().is_empty() && !selected_device.contains('\0'),
             "A valid device must be selected"
@@ -368,13 +367,15 @@ fn parse_configuration(
         .map(|device| expand(&device))
         .transpose()?;
     let pre_launch_task = optional_string(object, "preLaunchTask")?
-        .map(|task| expand(&task))
+        .filter(|task| !task.is_empty())
+        .map(|task| {
+            if task == "${defaultBuildTask}" {
+                Ok(task)
+            } else {
+                expand(&task)
+            }
+        })
         .transpose()?;
-    if pre_launch_task.is_some() {
-        warnings.push(format!(
-            "{label}: preLaunchTask is not supported and will block launching."
-        ));
-    }
     let run_tests_on_device = match object.get("runTestsOnDevice") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(value)) => *value,
@@ -471,7 +472,7 @@ fn absolute_path(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn expand_variables(text: &str, workspace: &Path) -> Result<String> {
+pub(crate) fn expand_variables(text: &str, workspace: &Path) -> Result<String> {
     let mut remaining = text;
     let mut result = String::new();
     while let Some(start) = remaining.find("${") {
@@ -769,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn pre_launch_tasks_block_launch_and_other_types_are_skipped() {
+    fn pre_launch_task_is_kept_and_other_types_are_skipped() {
         let file = parse(
             r#"{"configurations":[
                 {"name":"task", "preLaunchTask":"build assets"},
@@ -780,8 +781,12 @@ mod tests {
             ]}"#,
         );
         assert_eq!(file.configurations.len(), 1);
-        assert_eq!(file.warnings.len(), 5);
-        assert!(file.configurations[0].flutter_args("macos").is_err());
+        assert_eq!(file.warnings.len(), 4);
+        assert_eq!(
+            file.configurations[0].pre_launch_task.as_deref(),
+            Some("build assets")
+        );
+        assert!(file.configurations[0].flutter_args("macos").is_ok());
     }
 
     #[test]

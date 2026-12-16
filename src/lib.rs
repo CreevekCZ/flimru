@@ -13,6 +13,7 @@ pub mod session;
 #[cfg(unix)]
 pub mod session_log;
 pub mod state;
+pub mod tasks;
 pub mod tool;
 #[cfg(unix)]
 pub mod worktree_group;

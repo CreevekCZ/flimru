@@ -327,6 +327,7 @@ fn log_export_live_modal_owns_input_selection_and_cursor_while_global_quit_remai
     let mut app = fixture(root.path(), "unused");
     app.runs.clear();
     let session = Session::start(&flimru::tool::RunCommand {
+        tasks: Default::default(),
         capture_vm_service: false,
             hot_capabilities: flimru::batch_commands::HotCapabilities::Supported, executable: "/bin/bash".into(),
         args: vec!["-c".into(), "stty raw -echo; printf 'ready'; while :; do IFS= read -rsn1 key || continue; printf '%s' \"$key\" >> \"$INPUT_LOG\"; done".into()],

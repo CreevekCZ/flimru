@@ -327,6 +327,16 @@ fn observe_project(
     )
 }
 
+pub(crate) fn read_text(path: &Path) -> Result<String, ReloadError> {
+    match read_observation(path, || false) {
+        Some(Observation::Content(bytes)) => {
+            String::from_utf8(bytes).map_err(|_| ReloadError::InvalidUtf8)
+        }
+        Some(Observation::Error(error)) => Err(error),
+        _ => Err(ReloadError::ReadFailed),
+    }
+}
+
 fn read_observation(path: &Path, cancelled: impl Fn() -> bool) -> Option<Observation> {
     if cancelled() {
         return None;

@@ -11,6 +11,7 @@ use std::{
 
 fn command(directory: &Path, script: &str) -> RunCommand {
     RunCommand {
+        tasks: Default::default(),
         capture_vm_service: false,
         hot_capabilities: flimru::batch_commands::HotCapabilities::Supported,
         executable: "/bin/sh".into(),

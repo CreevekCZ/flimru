@@ -16,6 +16,7 @@ pub struct FlutterTool {
 #[derive(Clone, Debug)]
 pub struct RunCommand {
     pub executable: PathBuf,
+    pub tasks: crate::tasks::Tasks,
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: std::collections::BTreeMap<String, String>,
@@ -100,6 +101,27 @@ impl FlutterTool {
         device: &str,
         ownit_compat: bool,
     ) -> Result<RunCommand> {
+        let tasks = self.pre_launch_tasks(config)?;
+        self.plan_with_tasks(config, device, ownit_compat, tasks)
+    }
+
+    pub fn pre_launch_tasks(&self, config: &LaunchConfig) -> Result<crate::tasks::Tasks> {
+        config
+            .pre_launch_task
+            .as_deref()
+            .map(|label| crate::tasks::Tasks::load(&self.workspace, label))
+            .transpose()
+            .map(Option::unwrap_or_default)
+            .context("Cannot resolve preLaunchTask")
+    }
+
+    pub(crate) fn plan_with_tasks(
+        &self,
+        config: &LaunchConfig,
+        device: &str,
+        ownit_compat: bool,
+        tasks: crate::tasks::Tasks,
+    ) -> Result<RunCommand> {
         if !config.cwd.is_dir() {
             bail!("Working directory does not exist: {}", config.cwd.display());
         }
@@ -173,6 +195,7 @@ impl FlutterTool {
             }
         }
         Ok(RunCommand {
+            tasks,
             executable,
             args,
             cwd: config.cwd.clone(),
@@ -307,6 +330,7 @@ mod tests {
     #[test]
     fn display_redacts_split_and_joined_defines() {
         let command = RunCommand {
+            tasks: Default::default(),
             capture_vm_service: false,
             hot_capabilities: crate::batch_commands::HotCapabilities::Supported,
             executable: "flutter".into(),

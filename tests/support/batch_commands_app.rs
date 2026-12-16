@@ -36,6 +36,7 @@ fn live(directory: &Path, name: &str, capabilities: HotCapabilities, reading: bo
     };
     let session = Session::start(
         &flimru::tool::RunCommand {
+            tasks: Default::default(),
             capture_vm_service: false,
             hot_capabilities: capabilities,
             executable: "/bin/bash".into(),

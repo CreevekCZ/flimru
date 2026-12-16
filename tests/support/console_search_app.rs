@@ -69,6 +69,7 @@ fn console_review_animation_shortcut_ignores_hidden_live_sessions_in_both_picker
         let mut app = crate::tests::app();
         let session = Session::start(
             &flimru::tool::RunCommand {
+                tasks: Default::default(),
                 capture_vm_service: false,
                 hot_capabilities: flimru::batch_commands::HotCapabilities::Supported,
                 executable: "/bin/sh".into(),
@@ -760,6 +761,7 @@ fn console_review_global_overlays_top_focus_and_direct_commands_do_not_edit_quer
 fn live(log: &Path, script: &str) -> runs::Run {
     let session = Session::start(
         &flimru::tool::RunCommand {
+            tasks: Default::default(),
             capture_vm_service: false,
             hot_capabilities: flimru::batch_commands::HotCapabilities::Supported,
             executable: "/bin/bash".into(),
