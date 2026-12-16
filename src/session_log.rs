@@ -28,6 +28,22 @@ pub struct LogPage {
     pub truncated: bool,
 }
 
+pub fn page_text(text: &str, cursor: Option<u64>, limit: usize) -> LogPage {
+    let limit = limit.clamp(4, MAX_READ);
+    let end = text.len();
+    let from = cursor.map_or(end.saturating_sub(limit), |cursor| {
+        cursor.min(end as u64) as usize
+    });
+    let from = text.ceil_char_boundary(from);
+    let to = text.floor_char_boundary((from + limit).min(end));
+    LogPage {
+        text: text[from..to].to_owned(),
+        cursor: to as u64,
+        end_cursor: end as u64,
+        truncated: cursor.is_none() && from > 0,
+    }
+}
+
 impl SessionLog {
     pub fn feed(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.text, bytes);
@@ -40,6 +56,24 @@ impl SessionLog {
             self.text.trim();
         }
         self.parser = vte::Parser::new();
+    }
+
+    pub fn archive_tail(&self, limit: usize) -> (String, bool) {
+        let bytes = &self.text.bytes;
+        let mut start = bytes.len().saturating_sub(limit);
+        let truncated = start > 0 || self.text.start > 0;
+        if truncated {
+            // Discard the leading partial line, which could contain the tail
+            // of a secret that cannot be matched after byte retention.
+            while start < bytes.len() {
+                start += 1;
+                if bytes[start - 1] == b'\n' {
+                    break;
+                }
+            }
+        }
+        let text: Vec<_> = bytes.range(start..).copied().collect();
+        (String::from_utf8_lossy(&text).into_owned(), truncated)
     }
 
     /// Without a cursor, return the latest page. With a cursor, resume at the

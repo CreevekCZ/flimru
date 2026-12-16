@@ -25,6 +25,8 @@ url = "2"
 yaml-rust2 = { version = "0.11", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
+aho-corasick = "1"
+base64 = "0.22"
 sha2 = "0.10"
 socket2 = "0.6"
 vte = "0.15"

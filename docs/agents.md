@@ -42,6 +42,7 @@ existing owner. You can still inspect, control or attach to a live session.
 | Find existing runs | `flimru_sessions` | `flimru session list` |
 | Find devices and configs | `flimru_targets` | `flimru session targets` |
 | Start | `flimru_start` | `flimru session start --device DEVICE_ID --config 'Launch name'` |
+| Read saved runs | `flimru_history` | `flimru session history [SAVED_RUN_ID]` |
 | Follow output | `flimru_logs` | `flimru session logs SESSION_ID --follow` |
 | Control one run | `flimru_control` | `flimru session reload SESSION_ID`, `restart`, or `stop` |
 
@@ -50,7 +51,11 @@ one-based `config_index` (`--config-index` in the CLI) for duplicate names.
 Save the session ID and pass the returned `cursor` on the next log read.
 Check logs for Flutter's reload or restart result. Failed runs include
 `error_summary` in session and MCP log responses. `flimru session logs`
-prints the summary to stderr and writes the transcript to stdout.
+prints the summary to stderr and writes the transcript to stdout. Use
+`flimru_history` to list saved run IDs and then read one by ID, even after the
+workspace owner exits. A history read uses the same byte-cursor convention as
+`flimru_logs`. Pass `worktree` (CLI `--worktree`) to read another checkout.
+When overriding `--state`, use the same parent directory as the owner.
 
 `flimru_targets` and `flimru session targets` hide devices on unsupported
 project platforms by default, including favorites. For diagnostics, pass

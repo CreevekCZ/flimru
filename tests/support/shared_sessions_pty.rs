@@ -138,7 +138,7 @@ impl Mcp {
         .unwrap();
         let list = client.request("tools/list", json!({}));
         let tools = list["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 6);
         for name in ["flimru_targets", "flimru_start"] {
             let tool = tools.iter().find(|t| t["name"] == name).unwrap();
             assert_eq!(
@@ -1658,4 +1658,77 @@ fn pre_launch_tasks_share_the_console_and_block_flutter_on_failure() {
     assert!(log.contains("preLaunchTask 'must fail' failed"));
     assert_eq!(std::fs::read(root.join("session.log")).unwrap(), before);
     tui.quit();
+}
+
+#[test]
+fn saved_runs_can_be_read_after_quit_from_the_cli_mcp_and_tui() {
+    let project = multi_project();
+    let root = project.path();
+    std::fs::write(
+        root.join(".vscode/launch.json"),
+        r#"{"configurations":[
+        {"name":"Archived debug","preLaunchTask":"setup","env":{"APP_SECRET":"app-secret-value"},
+         "toolArgs":["--dart-define=TOKEN=define-secret-value"]}
+    ]}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join(".vscode/tasks.json"), r#"{"version":"2.0.0","tasks":[
+        {"label":"setup","type":"shell","command":"echo \"$TASK_SECRET\"; echo 'saved console marker'; echo 'define-secret-value app-secret-value'",
+         "options":{"env":{"TASK_SECRET":"task-secret-value"}}}
+    ]}"#).unwrap();
+    let mut tui = Terminal::start(root, &root.join("state.json"));
+    tui.until("Alpha");
+    cli(
+        &mut tui,
+        root,
+        &["start", "--device", "alpha", "--config", "Archived debug"],
+    );
+    tui.until("READY:alpha");
+    tui.until("task-secret-value");
+    tui.quit(); // Quit with Flutter still running.
+    let listing = |args: &[&str]| {
+        succeeded(
+            flimru()
+                .current_dir(root)
+                .args(["session", "--state"])
+                .arg(root.join("state.json"))
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&listing(&["list"])).unwrap()["sessions"],
+        json!([])
+    );
+    let runs: Value = serde_json::from_str(&listing(&["history"])).unwrap();
+    let id = runs["runs"][0]["id"].as_str().unwrap();
+    let text = listing(&["history", id]);
+    assert!(text.contains("saved console marker"));
+    assert!(text.contains("[redacted]"));
+    for secret in [
+        "task-secret-value",
+        "app-secret-value",
+        "define-secret-value",
+    ] {
+        assert!(!text.contains(secret));
+    }
+    let mut mcp = Mcp::connect(root);
+    let response = mcp.tool("flimru_history", json!({"id": id, "cursor": 0}));
+    assert_eq!(response["structuredContent"]["text"], text);
+    let mut reopened = Terminal::start(root, &root.join("state.json"));
+    reopened.until("Alpha");
+    reopened.send(b"H");
+    reopened.until("Saved runs");
+    reopened.until("Archived debug");
+    reopened.send(b"\r");
+    reopened.until("saved console marker");
+    assert!(
+        !reopened
+            .screen
+            .screen()
+            .contents()
+            .contains("task-secret-value")
+    );
+    reopened.quit();
 }

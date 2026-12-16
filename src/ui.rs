@@ -76,6 +76,8 @@ pub enum MouseAction {
     SwitchConsole(usize),
     CloseConsole(usize),
     CloseLastLog,
+    #[cfg(unix)]
+    SavedRuns,
     Devices,
     StopAll,
     AddSession,
@@ -311,6 +313,8 @@ pub fn available_actions(app: &App) -> Vec<ActionItem> {
             }
         }
     }
+    #[cfg(unix)]
+    add("Saved runs", "", MouseAction::SavedRuns);
     if matches!(app.page, Page::Console | Page::LastLog) {
         add("Export retained console log", "", MouseAction::ExportLog);
         if reviewing {

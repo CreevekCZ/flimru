@@ -114,11 +114,59 @@ impl Client {
         Ok(stream)
     }
 
+    pub(super) fn history(&self, selector: Option<&str>) -> Result<flimru::run_history::History> {
+        use flimru::run_history::{self, History};
+        let group = selector
+            .map(|_| group(&self.settings, &self.workspace))
+            .transpose()?
+            .flatten();
+        let checkout = match selector {
+            Some(selector) => {
+                &group
+                    .as_ref()
+                    .context("No Git worktrees in this project")?
+                    .select(selector)?
+                    .root
+            }
+            None => run_history::checkout(&self.workspace),
+        };
+        Ok(History::new(&self.settings.state_path()?, checkout))
+    }
+
+    fn saved_runs(
+        &self,
+        id: Option<&str>,
+        selector: Option<&str>,
+        cursor: Option<u64>,
+        limit: usize,
+    ) -> Result<Value> {
+        let history = self.history(selector)?;
+        if let Some(id) = id {
+            let log = history.read(id)?;
+            let page = flimru::session_log::page_text(&log.text, cursor, limit);
+            Ok(
+                json!({"entry": log.entry, "text": page.text, "cursor": page.cursor,
+                "end_cursor": page.end_cursor, "truncated": page.truncated || log.entry.truncated}),
+            )
+        } else {
+            ensure!(cursor.is_none(), "Specify a saved run ID to use a cursor");
+            Ok(json!({"runs": history.list()?}))
+        }
+    }
+
     pub(super) fn request(&self, mut request: Request) -> Result<Value> {
         let selector = match &mut request {
             Request::Targets { worktree, .. } => worktree.take(),
             Request::Start(start) => start.worktree.take(),
             Request::Sessions { id: None } => return self.sessions(),
+            Request::History {
+                id,
+                worktree,
+                cursor,
+                limit,
+            } => {
+                return self.saved_runs(id.as_deref(), worktree.as_deref(), *cursor, *limit);
+            }
             _ => {
                 let stream = self.management_connection()?.context(
                     "No retained session for this workspace. List sessions for current IDs.",

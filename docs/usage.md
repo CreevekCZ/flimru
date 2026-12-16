@@ -422,6 +422,20 @@ Use a single command string for scripts or a `{ "value": "...", "quoting":
 providers, platform overrides, and interactive variable substitutions are
 unsupported. Flimru reports unsupported execution settings before starting.
 
+### Saved runs
+
+On Unix, open **Saved runs** from the Actions menu or press **H** in the picker.
+Choose a run to read its saved transcript, including after Flimru restarts.
+Flimru keeps the 10 most recent finished runs per checkout, with up to 256 KiB
+of transcript per run. It stores them in a private `flimru-run-history`
+directory beside the settings file, so a custom `--state` also sets the
+history location.
+
+Saved transcripts redact known environment and Dart define values, including
+values read from JSON and dotenv define files. If Flimru cannot read a define
+file it withholds the saved transcript. Live output and explicit console
+exports may still contain secrets printed by the app or its tasks.
+
 State is stored as JSON in the platform configuration directory. If the file
 is corrupt, the launcher warns and disables persistence so the original file
 is preserved until repaired.

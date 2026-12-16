@@ -1,4 +1,4 @@
-//! The stdio MCP lifecycle and five tools. Tool calls use the same socket
+//! The stdio MCP lifecycle and session tools. Tool calls use the same socket
 //! protocol as the CLI; initialization and discovery require no open TUI.
 
 use super::{Client, Control, GUIDANCE, Request, transport};
@@ -106,6 +106,7 @@ impl StdioServer<'_> {
             "flimru_sessions" => "sessions",
             "flimru_start" => "start",
             "flimru_logs" => "logs",
+            "flimru_history" => "history",
             "flimru_control" => "control",
             _ => return None,
         };
@@ -131,7 +132,7 @@ impl StdioServer<'_> {
             }
             fields.insert("action".into(), json!(action));
             let request: Request = serde_json::from_value(args)?;
-            if let Request::Logs { limit, .. } = &request {
+            if let Request::Logs { limit, .. } | Request::History { limit, .. } = &request {
                 ensure!(
                     (4..=flimru::session_log::MAX_READ).contains(limit),
                     "Log limit must be between 4 and 65536 bytes."
@@ -158,7 +159,7 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn tools() -> [Value; 5] {
+fn tools() -> [Value; 6] {
     let worktree = || json!({"type":"string","minLength":1,"description":"Optional worktrees[].selector, exact branch or absolute checkout path. Defaults to this MCP server’s project. Prefer the selector to detect replacements."});
     let id = || json!({"type": "string", "description": "Full session ID returned by Flimru."});
     [
@@ -202,6 +203,18 @@ fn tools() -> [Value; 5] {
                 "limit": {"type": "integer", "minimum": 4, "maximum": flimru::session_log::MAX_READ, "default": super::MCP_LOG_BYTES}
             }),
             &["id"],
+            true,
+        ),
+        tool(
+            "flimru_history",
+            "List saved runs in one checkout or read a private redacted transcript after Flimru closes. Use a saved run ID from the list. Omit cursor for recent output or use 0 for the beginning.",
+            json!({
+                "worktree": worktree(),
+                "id": {"type":"string","description":"Saved run ID from flimru_history."},
+                "cursor": {"type":"integer","minimum":0},
+                "limit": {"type":"integer","minimum":4,"maximum":flimru::session_log::MAX_READ,"default":super::MCP_LOG_BYTES}
+            }),
+            &[],
             true,
         ),
         tool(

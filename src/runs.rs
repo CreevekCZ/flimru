@@ -42,6 +42,8 @@ pub struct Run {
     pub scrollback_len: usize,
     pub outcome: Option<String>,
     pub error_summary: Option<String>,
+    #[cfg(unix)]
+    pub archive: Option<flimru::run_history::Capture>,
     pub offset: usize,
     view_rows: u16,
 }
@@ -96,6 +98,8 @@ impl Run {
             scrollback_len: 0,
             outcome: None,
             error_summary: None,
+            #[cfg(unix)]
+            archive: None,
             offset: 0,
             view_rows: 1,
         }
@@ -132,7 +136,9 @@ impl Run {
             ended_log,
             scrollback_len: 0,
             outcome: Some(format!("failed: {message}")),
-            error_summary: Some(crate::failure_summary::summarize("", &diagnostic)),
+            error_summary: Some(flimru::failure_summary::summarize("", &diagnostic)),
+            #[cfg(unix)]
+            archive: None,
             offset: 0,
             view_rows: rows,
         }
@@ -157,6 +163,22 @@ impl Run {
             .as_ref()
             .map(|session| &session.log)
             .or(self.ended_log.as_ref())
+    }
+
+    #[cfg(unix)]
+    pub fn archive_finished(
+        &mut self,
+        writer: &mut flimru::run_history::Writer,
+    ) -> anyhow::Result<()> {
+        if let (Some(archive), Some(log)) = (self.archive.take(), self.ended_log.as_ref()) {
+            archive.finish(
+                log,
+                self.outcome.clone().unwrap_or_default(),
+                self.error_summary.is_some(),
+                writer,
+            )?;
+        }
+        Ok(())
     }
 
     pub fn screen(&self) -> Option<&vt100::Screen> {
@@ -249,7 +271,7 @@ impl Run {
                     .unwrap_or_default();
                 #[cfg(not(unix))]
                 let text = session.parser.screen().contents();
-                self.error_summary = Some(crate::failure_summary::summarize(&text, &outcome));
+                self.error_summary = Some(flimru::failure_summary::summarize(&text, &outcome));
             }
             self.offset = session.parser.screen().scrollback();
             self.scrollback_len = session.scrollback_len;

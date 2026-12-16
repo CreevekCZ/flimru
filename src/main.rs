@@ -5,7 +5,8 @@ pub mod console_search;
 mod console_style;
 mod custom_run;
 pub mod export_dialog;
-mod failure_summary;
+#[cfg(unix)]
+mod history_view;
 mod runs;
 mod selection;
 #[cfg(unix)]
@@ -260,6 +261,10 @@ pub(crate) struct App {
     discovery: Discovery,
     saved: State,
     state_path: PathBuf,
+    #[cfg(unix)]
+    history_writer: flimru::run_history::Writer,
+    #[cfg(unix)]
+    history_view: Option<history_view::View>,
     persistence_enabled: bool,
     discovered: Vec<Device>,
     devices: Vec<Device>,
@@ -449,6 +454,10 @@ fn preserve_config_source(
 }
 
 impl Settings {
+    fn state_path(&self) -> Result<PathBuf> {
+        self.state.clone().map_or_else(state::default_path, Ok)
+    }
+
     fn workspace(&self, project: Option<PathBuf>) -> Result<PathBuf> {
         let start = project
             .unwrap_or(std::env::current_dir()?)
@@ -567,10 +576,7 @@ fn create_app(settings: &Settings, workspace: PathBuf) -> Result<App> {
 fn load_app(settings: &Settings, workspace: PathBuf, interactive: bool) -> Result<App> {
     let (launch, tool) = settings.catalog(&workspace)?;
     let path = launch.path.clone();
-    let state_path = match &settings.state {
-        Some(path) => path.clone(),
-        None => state::default_path()?,
-    };
+    let state_path = settings.state_path()?;
     let (saved, persistence_enabled, status) = match state::load(&state_path) {
         Ok(saved) => (saved, true, "Choose a device to continue.".into()),
         Err(error) => (
@@ -625,6 +631,10 @@ fn load_app(settings: &Settings, workspace: PathBuf, interactive: bool) -> Resul
         discovery,
         saved,
         state_path,
+        #[cfg(unix)]
+        history_writer: Default::default(),
+        #[cfg(unix)]
+        history_view: None,
         persistence_enabled,
         discovered: vec![],
         devices: vec![],
@@ -891,6 +901,10 @@ impl App {
     /// Covered console UI owns input/cursor even without a frozen review source.
     /// Capture identity remains separate from presentation ownership.
     fn console_ui_owned(&self) -> bool {
+        #[cfg(unix)]
+        if self.history_view.is_some() {
+            return true;
+        }
         self.reviewing()
             || self.showing_operation_details()
             || self.export_dialog_open()
@@ -966,6 +980,15 @@ impl App {
         // not let a modal's enlarge message clear those active controls.
         if self.quit_confirmation && (frame.area().width < 34 || frame.area().height < 12) {
             ui::draw(frame, self);
+            return;
+        }
+        #[cfg(unix)]
+        if self.history_view.is_some() {
+            ui::draw_content(frame, self);
+            if let Some(view) = &self.history_view {
+                view.draw(frame);
+            }
+            ui::draw_overlays(frame, self);
             return;
         }
         if self.export_dialog_open() || self.batch_report.is_some() {
@@ -1843,6 +1866,25 @@ impl App {
             run.flavor = plan.flavor().map(str::to_owned);
             run.launch_source = Some(launch_source.clone());
             run.uses_device = config.needs_device();
+            #[cfg(unix)]
+            {
+                use flimru::run_history::{self, Capture, History};
+                let checkout = launch_source
+                    .checkout
+                    .as_deref()
+                    .unwrap_or_else(|| run_history::checkout(&launch_source.workspace));
+                run.archive = Some(Capture::new(
+                    History::new(&self.state_path, checkout),
+                    run.id,
+                    run.config.clone(),
+                    run.device.name.clone(),
+                    &plan,
+                ));
+                if run.session.is_none() && run.archive_finished(&mut self.history_writer).is_err()
+                {
+                    self.status = "Could not queue a saved run log.".into();
+                }
+            }
             next_runs.push(run);
         }
         let first = next_runs
@@ -2854,6 +2896,10 @@ impl App {
                     && self.page == Page::Console
                     && index == self.active_run
                     && !console_ui_owned);
+            #[cfg(unix)]
+            if just_ended && run.archive_finished(&mut self.history_writer).is_err() {
+                self.status = "Could not queue a saved run log.".into();
+            }
             if just_ended && reviewed_source == Some(run.id) {
                 reviewed_outcome = run
                     .outcome
@@ -2893,6 +2939,11 @@ impl App {
                 self.merge();
             }
         }
+        #[cfg(unix)]
+        if self.history_writer.failed() {
+            self.status = "Could not save an archived run log.".into();
+            changed = true;
+        }
         changed |= self.advance_availability();
         // Acknowledged export outcomes follow lifecycle/discovery notices.
         changed |= self.advance_export();
@@ -2908,6 +2959,47 @@ impl App {
             redraw: changed,
             output_received,
         })
+    }
+
+    #[cfg(unix)]
+    fn shutdown_history(&mut self) {
+        // Stop all owned groups before draining the final PTY bytes.
+        for run in &mut self.runs {
+            if let Some(session) = &mut run.session {
+                session.stop_requested = Some(Instant::now());
+                session.force_stop();
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.runs.iter().any(|run| run.session.is_some()) && Instant::now() < deadline {
+            for run in &mut self.runs {
+                run.tick();
+                if run.session.is_none() {
+                    let _ = run.archive_finished(&mut self.history_writer);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for run in &mut self.runs {
+            if let Some(mut session) = run.session.take() {
+                run.ended_log = Some(session.take_log());
+                run.outcome = Some("Interrupted when Flimru closed".into());
+                let _ = run.archive_finished(&mut self.history_writer);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn open_history(&mut self) {
+        use flimru::run_history::{self, History};
+        let checkout = self.active_checkout().map_or_else(
+            || run_history::checkout(&self.launch.workspace),
+            |entry| entry.root.as_path(),
+        );
+        let history = History::new(&self.state_path, checkout);
+        self.history_view = Some(history_view::View::open(history));
+        self.actions_open = false;
+        self.top_focus = None;
     }
 
     fn back(&mut self) {
@@ -2954,6 +3046,13 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
             self.actions_open = false;
             self.quit_confirmation = true;
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        if let Some(view) = &mut self.history_view {
+            if view.key(key.code, ratatui::layout::Rect::new(0, 0, cols, rows)) {
+                self.history_view = None;
+            }
             return Ok(false);
         }
         if self.custom_run.is_some() {
@@ -3373,6 +3472,8 @@ impl App {
             }
             KeyCode::Char('r') if self.page == Page::Devices => self.discovery.refresh(),
             KeyCode::Char('r' | 'c') => self.request_config_reload(),
+            #[cfg(unix)]
+            KeyCode::Char('H') => self.open_history(),
             KeyCode::Char('l') if self.last_log.is_some() => self.page = Page::LastLog,
             KeyCode::Char('f') if self.page == Page::Devices => {
                 if let Some(device) = self
@@ -3554,6 +3655,11 @@ fn validate_launch_paths(
 
 impl App {
     fn paste(&mut self, text: &str) {
+        #[cfg(unix)]
+        if self.history_view.is_some() {
+            return;
+        }
+
         if let Some(dialog) = &mut self.custom_run {
             if !self.quit_confirmation {
                 dialog.paste(text);
@@ -3682,6 +3788,11 @@ impl App {
             {
                 return self.activate(action, area);
             }
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        if let Some(view) = &mut self.history_view {
+            view.mouse(event, area);
             return Ok(false);
         }
         if self.custom_run.is_some() {
@@ -4235,6 +4346,11 @@ impl App {
                 self.request_config_reload();
                 return Ok(false);
             }
+            #[cfg(unix)]
+            MouseAction::SavedRuns => {
+                self.open_history();
+                return Ok(false);
+            }
             MouseAction::LastLog => {
                 if self.last_log.is_some() {
                     if self.page != Page::LastLog {
@@ -4483,6 +4599,10 @@ mod tests {
             discovery,
             saved: State::default(),
             state_path: workspace.join("unused-state.json"),
+            #[cfg(unix)]
+            history_writer: Default::default(),
+            #[cfg(unix)]
+            history_view: None,
             persistence_enabled: false,
             discovered: vec![],
             devices: vec![],

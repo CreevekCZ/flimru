@@ -287,6 +287,7 @@ pub fn owner(workspace: PathBuf, settings: Settings) -> Result<()> {
     }
     // A confirmed Quit acknowledges only after reaping all owned children
     // and unlinking this instance's socket and lock.
+    app.shutdown_history();
     app.runs.clear();
     app.review.take();
     let final_export = app.shutdown_export();

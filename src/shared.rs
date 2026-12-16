@@ -75,6 +75,12 @@ pub enum CliAction {
         #[arg(long)]
         follow: bool,
     },
+    /// List saved runs after the workspace owner has closed, or read one by ID.
+    History {
+        id: Option<String>,
+        #[arg(long)]
+        worktree: Option<String>,
+    },
     /// Request hot reload for one session.
     Reload { id: String },
     /// Request hot restart for one session.
@@ -197,6 +203,13 @@ pub enum Request {
         limit: usize,
         until: Option<u64>,
     },
+    History {
+        id: Option<String>,
+        worktree: Option<String>,
+        cursor: Option<u64>,
+        #[serde(default = "mcp_log_bytes")]
+        limit: usize,
+    },
     Control {
         id: String,
         control: Control,
@@ -302,6 +315,26 @@ fn cli(client: &Client, action: CliAction) -> Result<()> {
         },
         CliAction::Start(start) => Request::Start(start),
         CliAction::Logs { id, follow } => return cli_logs(client, id, follow),
+        CliAction::History {
+            id: Some(id),
+            worktree,
+        } => {
+            let history = client.history(worktree.as_deref())?;
+            let saved = history.read(&id)?;
+            let mut stdout = io::stdout().lock();
+            if let Err(error) = stdout.write_all(saved.text.as_bytes())
+                && error.kind() != io::ErrorKind::BrokenPipe
+            {
+                return Err(error.into());
+            }
+            return Ok(());
+        }
+        CliAction::History { id: None, worktree } => Request::History {
+            id: None,
+            worktree,
+            cursor: None,
+            limit: MCP_LOG_BYTES,
+        },
         CliAction::Reload { id } => Request::Control {
             id,
             control: Control::Reload,
@@ -434,6 +467,7 @@ impl App {
                 *redraw = true;
                 Ok(summary(self.shared_run(id)?, instance))
             }
+            Request::History { .. } => bail!("Saved run history is read by the client"),
             Request::Logs {
                 id,
                 cursor,
