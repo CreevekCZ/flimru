@@ -51,7 +51,9 @@ one-based `config_index` (`--config-index` in the CLI) for duplicate names.
 Save the session ID and pass the returned `cursor` on the next log read.
 Check logs for Flutter's reload or restart result. Failed runs include
 `error_summary` in session and MCP log responses. `flimru session logs`
-prints the summary to stderr and writes the transcript to stdout. Use
+prints the summary to stderr and writes the transcript to stdout. Plain-text
+logs collapse progress redraws and publish each completed line once. The last
+unterminated line is available when the run ends. Use
 `flimru_history` to list saved run IDs and then read one by ID, even after the
 workspace owner exits. A history read uses the same byte-cursor convention as
 `flimru_logs`. Pass `worktree` (CLI `--worktree`) to read another checkout.

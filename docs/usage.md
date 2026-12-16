@@ -431,6 +431,9 @@ of transcript per run. It stores them in a private `flimru-run-history`
 directory beside the settings file, so a custom `--state` also sets the
 history location.
 
+Saved transcripts collapse progress redraws into the final text for each line.
+The live console continues to render the full terminal output.
+
 Saved transcripts redact known environment and Dart define values, including
 values read from JSON and dotenv define files. If Flimru cannot read a define
 file it withholds the saved transcript. Live output and explicit console
