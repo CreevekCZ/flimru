@@ -22,7 +22,14 @@ class Flimru < Formula
           "type": "dart",
           "request": "launch",
           "program": "lib/main.dart",
+          "preLaunchTask": "Verify setup",
         }],
+      }
+    JSON
+    (testpath/".vscode/tasks.json").write <<~JSON
+      {
+        "version": "2.0.0",
+        "tasks": [{"label": "Verify setup", "type": "process", "command": "/usr/bin/true"}]
       }
     JSON
     flutter = testpath/"flutter"
@@ -31,6 +38,9 @@ class Flimru < Formula
     output = shell_output("#{bin}/flimru #{testpath} --check --flutter #{flutter}")
     assert_match "1 launch configurations", output
     assert_match "Homebrew smoke test", output
+    refute_match "Cannot launch", output
+    history = shell_output("#{bin}/flimru session --project #{testpath} --state #{testpath}/state.json history")
+    assert_match '"runs": []', history
     assert_match "flimru #{version}", shell_output("#{bin}/flimru --version")
   end
 end
