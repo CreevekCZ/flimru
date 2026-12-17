@@ -465,14 +465,18 @@ struct View {
     changed_focus: bool,
 }
 impl View {
-    fn new(socket: UnixStream, area: Size) -> Result<Self> {
-        let output = Output::default();
-        let terminal = Terminal::with_options(
+    fn terminal(output: &Output, area: Size) -> io::Result<Terminal<CrosstermBackend<Output>>> {
+        Terminal::with_options(
             CrosstermBackend::new(output.clone()),
             TerminalOptions {
                 viewport: Viewport::Fixed(Rect::new(0, 0, area.width, area.height)),
             },
-        )?;
+        )
+    }
+
+    fn new(socket: UnixStream, area: Size) -> Result<Self> {
+        let output = Output::default();
+        let terminal = Self::terminal(&output, area)?;
         Ok(Self {
             socket,
             terminal,
@@ -548,9 +552,16 @@ impl View {
             "Terminal dimensions or input count exceeded limits"
         );
         if *area != input.area().as_size() {
+            let size = input.area().as_size();
+            // Resizing a Ratatui fixed viewport queries the backend's size
+            // while clearing it. The detached owner has no controlling TTY.
+            self.terminal = Self::terminal(&self.output, size)?;
+            crossterm::queue!(
+                self.output,
+                crossterm::terminal::Clear(crossterm::terminal::ClearType::All)
+            )?;
             app.selection = None;
-            *area = input.area().as_size();
-            self.terminal.resize(input.area())?;
+            *area = size;
             *redraw = true;
         }
         if app.interact(input, redraw)? {
