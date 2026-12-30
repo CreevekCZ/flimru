@@ -1,0 +1,167 @@
+namespace flimru
+
+// The Rust picker treats filters as append-only queries. Enter keeps the
+// query (including an empty query) until Escape clears it.
+priv fn Viewer.apply_filter(mut s: Viewer) {
+    s.config_required = false
+    s.insert_at = s.filter.len()
+    s.rebuild(false)
+    s.selected = 0
+}
+
+pub fn Viewer.clear_filter(mut s: Viewer) {
+    s.filter_active = false
+    s.filtering = false
+    s.filter = ""
+    s.apply_filter()
+}
+
+pub fn Viewer.filter_paste(mut s: Viewer, text: str) {
+    if !s.filtering { return }
+    let left = 512u64.saturating_sub(std.text.char_count(s.filter))
+    for ch in text.chars() {
+        if left == 0 { break }
+        if ch < 32 || (ch >= 127 && ch <= 159) { continue }
+        std.text.push_char(mut s.filter,ch)
+        left -= 1
+    }
+    s.apply_filter()
+}
+
+pub fn Viewer.filter_key(mut s: Viewer, code: u32, text: str, mods: u8) {
+    if code == terminal.KEY_ESCAPE { s.clear_filter(); return }
+    if code == terminal.KEY_ENTER { s.filtering = false }
+    else if code == terminal.KEY_BACKSPACE {
+        let end = s.filter.floor_char_boundary(s.filter.len().saturating_sub(1))
+        s.filter = s.filter[0..end].clone()
+        s.apply_filter()
+        return
+    } else if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 &&
+        !(code >= terminal.KEY_INSERT && code <= terminal.KEY_KP_BEGIN) && !text.is_empty() {
+        s.filter_paste(text)
+        return
+    }
+    if !s.is_tree() {
+        s.selected = 0
+        s.config_required = false
+    }
+}
+
+// History owns the keyboard before global session commands. Its scroll
+// commands are limited to arrows, page keys, Home and End.
+pub fn Viewer.history_key(mut s: Viewer, code: u32) {
+    if code == terminal.KEY_ESCAPE { s.action("back"); return }
+    let log = s.page == "Saved run"
+    if code == terminal.KEY_ENTER {
+        if !log { s.action("next") }
+        return
+    }
+    let height = s.history_rows()
+    let last = if log { s.saved_lines.len().saturating_sub(height) } else { s.rows.len().saturating_sub(1) }
+    let pos = if log { s.scroll } else { s.selected }
+    if code == terminal.KEY_UP { pos = pos.saturating_sub(1) }
+    else if code == terminal.KEY_DOWN { pos += 1 }
+    else if code == terminal.KEY_PAGE_UP { pos = pos.saturating_sub(height) }
+    else if code == terminal.KEY_PAGE_DOWN { pos += height }
+    else if code == terminal.KEY_HOME { pos = 0 }
+    else if code == terminal.KEY_END { pos = last }
+    else { return }
+    if log { s.scroll = std.num.min(pos,last) } else { s.selected = std.num.min(pos,last) }
+}
+
+pub fn Viewer.history_rows(s: Viewer) -> u64 { std.num.max(1,s.height.saturating_sub(6)) }
+pub fn Viewer.is_history(s: Viewer) -> bool { s.page == "Saved runs" || s.page == "Saved run" }
+pub fn Viewer.history_first(s: Viewer) -> u64 { (s.selected+1).saturating_sub(s.history_rows()) }
+
+pub fn Viewer.worktree_key(mut s: Viewer, code: u32, text: str, mods: u8) {
+    if s.filtering { s.filter_key(code,text,mods); return }
+    if code == terminal.KEY_ESCAPE { s.action("back") }
+    else if code == terminal.KEY_ENTER { s.action("next") }
+    else if code == terminal.KEY_UP || code == 'k' { s.selected = s.selected.saturating_sub(1) }
+    else if code == terminal.KEY_DOWN || code == 'j' { s.selected = std.num.min(s.selected+1,s.rows.len().saturating_sub(1)) }
+    else if code == terminal.KEY_HOME { s.selected = 0 }
+    else if code == terminal.KEY_END { s.selected = s.rows.len().saturating_sub(1) }
+    else if code == '/' { s.action("filter") }
+    else if code == 'i' && !s.rows.is_empty() { s.action("explain") }
+    else if code == 'r' { s.action("refresh") }
+}
+
+pub fn Viewer.picker_key(mut s: Viewer, code: u32, _text: str, mods: u8) {
+    let devices = s.page == "Devices"
+    let up = code == terminal.KEY_UP || code == 'k'
+    let down = code == terminal.KEY_DOWN || code == 'j'
+    let count = s.rows.len()
+    if up || down || code == terminal.KEY_HOME || code == terminal.KEY_END {
+        let absent = !devices && (s.config_required || s.selected >= count)
+        s.config_required = false
+        if absent {
+            s.selected = if up || code == terminal.KEY_END { count.saturating_sub(1) } else { 0 }
+        } else if code == terminal.KEY_UP && s.selected == 0 {
+            s.focus_top(false)
+        } else if up { s.selected = s.selected.saturating_sub(1) }
+        else if down { s.selected = std.num.min(s.selected+1,count.saturating_sub(1)) }
+        else if code == terminal.KEY_HOME { s.selected = 0 }
+        else { s.selected = count.saturating_sub(1) }
+        if s.status.starts_with("Select a configuration") { s.status = "" }
+        return
+    }
+    if code == terminal.KEY_ESCAPE && (s.filter_active || !s.filter.is_empty()) { s.clear_filter(); return }
+    if code == terminal.KEY_ESCAPE || code == 'q' { s.action("back"); return }
+    if code == terminal.KEY_ENTER { s.action("next"); return }
+    if code == 'w' && mods == 0 && (!s.trees().is_empty() || string(s.opts,"key").starts_with("git:")) {
+        s.action("catalog")
+        return
+    }
+    if code == 'o' && mods == 0 && !devices { s.action("custom"); return }
+    let action = match code {
+        47 => "filter", 63 => "help", 72 => "history", 108 => "last",
+        117 => "toggle", 99 => "reload", 114 => if devices { "refresh" } else { "reload" },
+        105 if !devices => "explain",
+        32 if devices && s.multi => "check",
+        100 if devices => "diagnostics",
+        102 if devices => "favorite",
+        109 if devices => "multi",
+        _ => "",
+    }
+    if !action.is_empty() { s.action(action) }
+}
+
+// After the toolbar, only actionable breadcrumb links or actual session
+// tabs receive focus. The same index sequence drives the header highlight.
+pub fn Viewer.top_count(s: Viewer) -> u64 {
+    let n = s.commands(false).len()
+    if !s.sessions.is_empty() { return n+s.sessions.len() }
+    if s.page == "Devices" && s.rows.is_empty() { return n }
+    n+1
+}
+
+pub fn Viewer.focus_top(mut s: Viewer, reverse: bool) {
+    s.filtering = false
+    s.scroll_drag = false
+    s.toolbar = true
+    s.focus = if reverse { s.top_count().saturating_sub(1) } else { 0 }
+}
+
+pub fn Viewer.toolbar_key(mut s: Viewer, code: u32, _text: str, _mods: u8) {
+    if code == terminal.KEY_ESCAPE || code == terminal.KEY_DOWN || code == terminal.KEY_TAB {
+        s.toolbar = false
+        return
+    }
+    if code == terminal.KEY_HOME || code == terminal.KEY_END { s.focus_top(code == terminal.KEY_END); return }
+    let n = s.top_count()
+    if code == terminal.KEY_LEFT { s.focus = if s.focus >= n || s.focus == 0 { n-1 } else { s.focus-1 }; return }
+    if code == terminal.KEY_RIGHT { s.focus = if s.focus >= n { 0 } else { (s.focus+1)%n }; return }
+    if code != terminal.KEY_ENTER && code != ' ' { return }
+    let buttons = s.commands(false)
+    if s.focus >= n { return }
+    if s.focus >= buttons.len() {
+        if !s.sessions.is_empty() { s.pick_tab(s.focus-buttons.len()) }
+        else if s.page == "Devices" { s.action("next") }
+        else if s.page == "Console" { s.action("devices") }
+        else { s.action("back") }
+        return
+    }
+    let action = buttons[s.focus].action
+    if action == "close" || action == "select" || action == "search" || action == "export" { s.toolbar = false }
+    s.action(action)
+}

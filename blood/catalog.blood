@@ -1,0 +1,190 @@
+namespace flimru
+
+// Do not probe the SDK here. A broken or removed project can still own runs.
+pub fn catalog_status(opts: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let root = string(opts, "project")
+    let explicit = string(opts, "launch")
+    let path = std.path.join(root, if explicit.is_empty() { ".vscode/launch.json" } else { explicit })
+    let missing = explicit.is_empty() && lacks_catalog(root)
+    let status = if missing { "missing" } else if file_kind(path, .File) { "present" } else { "unavailable" }
+    let file = std.json.object()
+    file.push("path", .Str(path))
+    file.push("status", .Str(status))
+    let obj = std.json.object()
+    obj.push("workspace", .Str(root.clone()))
+    obj.push("launch_file", file.finish())
+    if missing && manifest_matches(root, false) {
+        obj.push("guidance", .Str(".vscode/launch.json is missing. Prefer .vscode/launch.json even for simple apps. If it is missing, inspect Gradle product flavors, Xcode shared schemes, Dart entry points, scripts and project docs. When authorized to edit this repository, create .vscode/launch.json with all verified launch configurations and flavors. Never guess a flavor or write secrets. Refresh flimru_targets immediately, then use flimru_start with the matching option. Flimru discovery writes no launch file. Without one, use the built-in modes when lib/main.dart exists or specify a one-off entry point."))
+    }
+    obj.finish()
+}
+
+priv fn platform_catalog(root: str, entries: Vec<std.json.Value>) -> Map<str, Vec<str>> needs { std.sys.Fs } {
+    let dirs: Map<str, Vec<str>> = Map.new()
+    let combined: Vec<str> = []
+    for cfg in entries {
+        let run_dir = string(cfg, "cwd")
+        let cwd: view str = if cfg.is_str() { root } else { run_dir }
+        if cwd.is_empty() || dirs.contains(cwd) || !needs_device(cfg) || !file_kind(cwd, .Dir) { continue }
+        let enabled = project_platforms(root, cwd)
+        for platform in enabled {
+            if !combined.contains(platform) { combined.push(platform.clone()) }
+        }
+        dirs.insert(cwd.to_owned(), enabled)
+    }
+    if dirs.is_empty() { combined = project_platforms(root, root) }
+    dirs.insert("", combined)
+    dirs
+}
+
+priv fn configuration_row(root: str, cfg: std.json.Value, index: u64, devices: Vec<std.json.Value>, platforms: Vec<str>, all: bool, helper: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let row = std.json.object()
+    let valid = string(cfg, "error").is_empty()
+    row.push("index", std.json.Value.from_u64(index))
+    row.push("name", field(cfg, "label"))
+    row.push("device_id", field(cfg, "deviceId"))
+    row.push("needs_device", if valid { .Bool(needs_device(cfg)) } else { .Null })
+    row.push("mode", if valid { .Str(effective_mode(cfg)) } else { .Null })
+    let diagnostics: Vec<std.json.Value> = []
+    if all { diagnostics = launch_reasons(cfg, root) }
+    else if !valid { diagnostics.push(field(cfg, "error")) }
+    row.push("diagnostics", list(diagnostics))
+    let blocked: Vec<std.json.Value> = []
+    let reasons = std.json.object()
+    if valid {
+        for d in devices {
+            let reason = std.text.join(incompatibilities(cfg, d, platforms, all && helper), " ")
+            if reason.is_empty() { continue }
+            blocked.push(field(d, "id"))
+            if all { reasons.push(string(d, "id"), .Str(reason)) }
+        }
+    }
+    row.push("unavailable_devices", list(blocked))
+    if all {
+        row.push("device_reasons", reasons.finish())
+        row.push("flavor", .Str(launch_flavor(app_options(cfg))))
+        row.push("valid", .Bool(valid))
+        if field(cfg, "warnings").is_array() { row.push("warnings", field(cfg, "warnings")) }
+    }
+    row.finish()
+}
+
+// CLI and MCP get only public metadata. The local viewer keeps its last
+// usable private launch data in memory across parse errors.
+pub fn catalog(opts: std.json.Value, scan: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let root = string(opts, "project")
+    let data = load_launch(root, string(opts, "launch"))
+    if !string(data, "error").is_empty() { return data }
+    let sdk = sdk_for(opts)
+    if !string(sdk, "error").is_empty() { return sdk }
+    let all = flag(opts, "all")
+    let helper = ipad_helper(opts)
+    let entries = array(field(data, "entries"))
+    let platforms = platform_catalog(root, entries)
+    let combined = platforms.get("") ?? ["*"]
+    let snapshot: std.json.Value = .Null
+    if field(opts, "cached_devices").is_array() {
+        let cached: Vec<std.json.Value> = []
+        for d in array(field(opts, "cached_devices")) {
+            if flag(d, "discovered") {
+                cached.push(device_item(string(d, "id"), string(d, "name"), string(d, "platform"), true, field(d, "supported_modes").len() == 1))
+            }
+        }
+        snapshot = list(cached)
+    } else if scan { snapshot = scan_devices(sdk, root) }
+    let visible: Vec<std.json.Value> = []
+    let incompatible: u64 = 0
+    for d in merge_devices(snapshot, opts, entries, helper) {
+        let blocked = platform_blocked(combined, d)
+        let item = put(d, "platform_compatible", .Bool(!blocked))
+        if blocked {
+            incompatible += 1
+            if !flag(opts, "show_incompatible") { continue }
+            let p = platform_for(d)
+            item = put(item, "platform_reason", .Str("This project does not support $p."))
+            if all { item = put(item, "platform_label", .Str(p)) }
+        }
+        visible.push(item)
+    }
+    let first = if all { 0 } else { std.num.min(number(opts, "config_offset"), entries.len()) }
+    let end = if all { entries.len() } else { std.num.min(first + 50, entries.len()) }
+    let configs: Vec<std.json.Value> = []
+    let defaults: std.json.Value = .Null
+    for i in first..end {
+        let cfg = entries[i]
+        if cfg.is_str() {
+            // Implicit defaults have the same preflight on every row. Do not
+            // stat the workspace or reassess each device for identical input.
+            if defaults.is_null() {
+                defaults = configuration_row(root, expand_entry(root,cfg), 1, visible, platforms.get(root) ?? ["*"], all, helper)
+            }
+            let row = std.json.object()
+            row.push("index",.from_u64(i+1))
+            row.push("name",cfg)
+            if defaults is .Object { keys, values } {
+                for j in 0..keys.len() {
+                    if keys[j] != "index" && keys[j] != "name" { row.push(keys[j],values[j]) }
+                }
+            }
+            configs.push(row.finish())
+        } else {
+            let supported = platforms.get(string(cfg, "cwd")) ?? ["*"]
+            configs.push(configuration_row(root, cfg, i + 1, visible, supported, all, helper))
+        }
+    }
+    let status = catalog_status(opts)
+    let obj = std.json.object()
+    obj.push("workspace", field(status, "workspace"))
+    obj.push("launch_file", field(status, "launch_file"))
+    if field(status, "guidance").is_str() { obj.push("guidance", field(status, "guidance")) }
+    obj.push("configuration_source", field(data, "source"))
+    obj.push("discovery_error", field(snapshot, "error"))
+    obj.push("flutter", field(sdk, "flutter"))
+    obj.push("flutter_prefix", field(sdk, "flutter_prefix"))
+    obj.push("devices", list(visible))
+    obj.push("incompatible_device_count", std.json.Value.from_u64(incompatible))
+    obj.push("discovering", .Bool(false))
+    obj.push("configurations", list(configs))
+    obj.push("next_config_offset", if end < entries.len() { std.json.Value.from_u64(end) } else { .Null })
+    if all {
+        if opts.get_view("viewer").is_some() { obj.push("_launch", data) }
+        obj.push("revision", field(data, "revision"))
+        obj.push("warnings", field(data, "warnings"))
+        obj.push("file_warnings", field(data, "file_warnings"))
+        obj.push("favorites", list(array(field(opts, "favorites"))))
+    }
+    obj.finish()
+}
+
+pub fn check_report(targets: std.json.Value) -> str {
+    let root = string(targets, "workspace")
+    let path = string(field(targets, "launch_file"), "path")
+    let sdk = string(targets, "flutter")
+    let prefix = if field(targets, "flutter_prefix").len() > 0 { " flutter" } else { "" }
+    let rows = array(field(targets, "configurations"))
+    let count: u64 = 0
+    for row in rows {
+        if flag(row, "valid") { count += 1 }
+    }
+    let output = "Project: $root\nLaunch: $path\nFlutter: $sdk$prefix\n$count launch configurations\n"
+    if string(targets, "configuration_source") != "launch_file" {
+        output.push("No .vscode/launch.json. Using in-memory options. A project launch file is recommended even for simple apps.\n")
+        if rows.is_empty() {
+            output.push("No lib/main.dart. Supply an entry point with Custom run or session start --entry.\n")
+        }
+    }
+    for row in rows {
+        let name = string(row, "name")
+        output.push("  $name\n")
+        for reason in array(field(row, "diagnostics")) {
+            let text = reason.as_str() ?? ""
+            output.push("    Cannot launch: $text\n")
+        }
+        output.push("    Select a target to assess device compatibility.\n")
+    }
+    for warning in array(field(targets, "warnings")) {
+        let text = warning.as_str() ?? ""
+        output.push("Warning: $text\n")
+    }
+    output
+}

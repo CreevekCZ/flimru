@@ -1,0 +1,98 @@
+namespace flimru
+
+priv fn rpc_code(response: std.json.Value) -> i64 {
+    field(field(response,"error"),"code").as_i64() ?? 0
+}
+
+priv fn tool_text(response: std.json.Value) -> str {
+    let result = field(response,"result")
+    string(field(result,"content").at(0) ?? .Null,"text")
+}
+
+test "MCP line length includes physical newlines only" {
+    assert mcp_fits(32767,false)
+    assert !mcp_fits(32768,false)
+    assert mcp_fits(32768,true)
+    assert !mcp_fits(32769,true)
+}
+
+test "MCP rejects malformed JSON, invalid IDs and non-finite numbers" {
+    provide { std.sys.Host, std.os.Libc } {
+        let session = Protocol {}
+        for msg in ["","{",r#"{"method":"\udfff"}"#,"1e999"] {
+            assert rpc_code(mcp_message(msg,.Null,mut session)) == -32700
+        }
+        let invalid: [u8;3] = [34,255,34]
+        assert rpc_code(mcp_message(invalid,.Null,mut session)) == -32700
+        let nested = "0"
+        for _ in 0..127 { nested = "[$nested]" }
+        assert rpc_code(mcp_message(nested,.Null,mut session)) == -32600
+        assert rpc_code(mcp_message("[$nested]",.Null,mut session)) == -32700
+        for id in ["-0","1.0","0.1","18446744073709551616","null","true","{}","[]"] {
+            let msg = "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":$id}"
+            let reply = mcp_message(msg,.Null,mut session)
+            assert rpc_code(reply) == -32600 && field(reply,"id").is_null()
+        }
+        for id in ["-9223372036854775808","18446744073709551615","\"client\""] {
+            let msg = "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":$id}"
+            let reply = mcp_message(msg,.Null,mut session)
+            assert field(reply,"id").encode() == id && field(reply,"result").is_object()
+        }
+    }
+}
+
+test "MCP initialization, notifications and tool errors have distinct response shapes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let s = Protocol {}
+        let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        let tools = r#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#
+        assert mcp_message(ready,.Null,mut s).is_null()
+        assert rpc_code(mcp_message(tools,.Null,mut s)) == -32002
+        assert rpc_code(mcp_message(r#"{"jsonrpc":"2.0","id":1,"method":"bad"}"#,.Null,mut s)) == -32601
+        assert rpc_code(mcp_message(r#"{"jsonrpc":"2.0","id":2,"method":"initialize"}"#,.Null,mut s)) == -32602
+        let init = r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"unknown"}}"#
+        let reply = mcp_message(init,.Null,mut s)
+        assert string(field(reply,"result"),"protocolVersion") == "2025-11-25"
+        assert rpc_code(mcp_message(tools,.Null,mut s)) == -32002
+        assert mcp_message(ready,.Null,mut s).is_null()
+        assert field(field(mcp_message(tools,.Null,mut s),"result"),"tools").len() == 6
+        let unknown = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"flimru_quit","arguments":null}}"#
+        assert rpc_code(mcp_message(unknown,.Null,mut s)) == -32602
+        for (args,message) in [
+            ("null","Tool arguments must be an object."),
+            ("{}","missing field `id`"),
+            (r#"{"id":null}"#,"invalid type: null, expected a string"),
+            (r#"{"until":0}"#,"Unexpected tool argument."),
+            (r#"{"action":"quit"}"#,"Unexpected tool argument."),
+            (r#"{"worktree":null}"#,"Specify a non-empty worktree selector or omit worktree."),
+            (r#"{"id":"x","limit":65537}"#,"Log limit must be between 4 and 65536 bytes."),
+            (r#"{"id":"x","cursor":-1}"#,"invalid value: integer `-1`, expected u64"),
+        ] {
+            let line = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"flimru_logs\",\"arguments\":$args}}"
+            let error = mcp_message(line,.Null,mut s)
+            assert flag(field(error,"result"),"isError") && tool_text(error) == message
+            assert field(field(error,"result"),"structuredContent").is_null()
+        }
+    }
+}
+
+test "MCP reinitialize resets readiness and negotiates structured content" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("flimru-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let opts = put(put(put(.Null,"project",.Str(root.clone())),"key",.Str(root.clone())),"state",.Str("$root/state.json"))
+        let s = Protocol {}
+        let history = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"flimru_history","arguments":{"id":null,"cursor":null}}}"#
+        for v in ["2025-11-25","2025-06-18","2025-03-26","2024-11-05"] {
+            let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$v\"}}"
+            assert string(field(mcp_message(init,opts,mut s),"result"),"protocolVersion") == v
+            assert rpc_code(mcp_message(history,opts,mut s)) == -32002
+            assert mcp_message(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,opts,mut s).is_null()
+            let reply = mcp_message(history,opts,mut s)
+            assert tool_text(reply) == r#"{"runs":[]}"#
+            let structured = field(field(reply,"result"),"structuredContent")
+            assert structured.is_object() == (v == "2025-11-25" || v == "2025-06-18")
+        }
+    }
+}

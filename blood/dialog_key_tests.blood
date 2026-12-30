@@ -1,0 +1,240 @@
+namespace flimru
+
+// Drive the public router, so that tests cover the order in which dialogs acquire input.
+priv fn dialog_console() -> Viewer {
+    let v = Viewer.new(parse("{}"))
+    let run = parse(r#"{"id":"fixture","workspace":"/demo","configuration":"Demo","state":"running","device":{"name":"Fixture"}}"#)
+    v.sessions = [run.clone()]
+    v.open_console(run)
+    v.received = true
+    v.plain = "fixture\n"
+    v
+}
+
+priv fn long_dialog(title: str) -> Viewer {
+    let v = dialog_console()
+    v.width = 34
+    v.height = 12
+    let lines = ""
+    for i in 0..40 { lines.push("Row $i\n") }
+    v.explain(title,lines)
+    v
+}
+
+test "Modified Enter dismisses quit, restoring the covered dialog and ignoring paste" {
+    for mods in [terminal.MOD_SHIFT,terminal.MOD_ALT,terminal.MOD_CTRL,terminal.MOD_SUPER] {
+        let v = dialog_console()
+        v.open_export()
+        let before = v.path.clone()
+        v.key('q',terminal.MOD_CTRL)
+        assert v.modal == "quit"
+        v.paste("y")
+        v.key(terminal.KEY_F1,0)
+        assert v.modal == "quit" && !v.exiting
+        v.key(terminal.KEY_ENTER,mods)
+        assert v.modal == "export" && !v.exiting && !v.quit
+        assert v.path == before && v.pending.is_empty()
+    }
+    for key in [terminal.KEY_ENTER,89u32,121u32] {
+        let v = dialog_console()
+        v.key('q',terminal.MOD_CTRL)
+        v.key(key,0)
+        assert v.exiting && v.quit
+    }
+    let v = dialog_console()
+    v.key('q',terminal.MOD_CTRL)
+    v.key('t',terminal.MOD_CTRL)
+    assert v.exiting && !v.quit
+}
+
+test "Actions cycles Tab and BackTab, pages, restores focus and redispatches unbound keys" {
+    let v = Viewer.new(parse("{}"))
+    v.width = 34
+    v.height = 12
+    v.key('p',terminal.MOD_CTRL)
+    let last = v.commands(true).len()-1
+    v.key(terminal.KEY_TAB,terminal.MOD_SHIFT)
+    assert v.menu == last
+    v.key(terminal.KEY_TAB,0)
+    assert v.menu == 0
+    v.key(terminal.KEY_PAGE_DOWN,0)
+    assert v.menu == v.menu_height()
+    v.key(terminal.KEY_PAGE_UP,0)
+    assert v.menu == 0
+    v.key('k',0)
+    assert v.menu == 0
+    v.key('j',0)
+    assert v.menu == 1
+    v.key(' ',0)
+    assert v.multi && v.modal.is_empty()
+    v.key('p',terminal.MOD_CTRL)
+    v.key('m',0)
+    assert !v.multi && v.modal.is_empty()
+    v.key('p',terminal.MOD_CTRL)
+    v.key('g',terminal.MOD_CTRL)
+    assert v.toolbar && v.modal.is_empty()
+    v.key('p',terminal.MOD_CTRL)
+    v.key(terminal.KEY_ESCAPE,0)
+    assert v.toolbar
+    v.key('p',terminal.MOD_CTRL)
+    v.key(terminal.KEY_END,0)
+    v.key(terminal.KEY_ENTER,0)
+    assert v.modal == "quit"
+    v.key('N',0)
+    assert v.modal.is_empty() && !v.exiting
+}
+
+test "Actions consumes paste, passes a live key once and respects frozen input ownership" {
+    let v = dialog_console()
+    v.key('p',terminal.MOD_CTRL)
+    v.paste("r")
+    v.key(terminal.KEY_F1,0)
+    assert v.modal == "actions" && v.pending.is_empty()
+    v.key('h',0)
+    assert v.modal.is_empty() && v.pending.len() == 1 && string(v.pending[0],"text") == "h"
+    v.pending.clear()
+    v.review = true
+    v.editing = true
+    v.key('p',terminal.MOD_CTRL)
+    v.key('q',0)
+    assert v.review && v.query.is_empty() && v.modal.is_empty() && v.pending.is_empty()
+}
+
+test "Help dismisses on any ordinary key, while configuration and tree details capture theirs" {
+    let v = Viewer.new(parse("{}"))
+    v.action("help")
+    v.key(terminal.KEY_F1,0)
+    v.paste("ignored")
+    assert v.modal == "details"
+    v.key('m',0)
+    assert v.modal.is_empty() && !v.multi
+    v.action("help")
+    v.key('p',terminal.MOD_CTRL)
+    assert v.modal == "actions"
+    v.key('p',terminal.MOD_CTRL)
+    assert v.modal.is_empty()
+    for title in ["Configuration Diagnostics","Worktree details"] {
+        let s = long_dialog(title)
+        s.key(terminal.KEY_DOWN,0)
+        s.key(terminal.KEY_END,0)
+        s.key(terminal.KEY_PAGE_DOWN,0)
+        s.key('p',terminal.MOD_CTRL)
+        assert s.dialog_top == 1 && s.modal == "details"
+        s.key(terminal.KEY_HOME,0)
+        assert s.dialog_top == 0
+        s.key('q',0)
+        if title == "Worktree details" { assert s.modal == "details"; s.key('i',0) }
+        assert s.modal.is_empty() && s.pending.is_empty()
+    }
+    v.explain("Configuration Diagnostics","Error")
+    v.key('c',terminal.MOD_ALT)
+    assert v.modal.is_empty() && v.pending.len() == 1
+}
+
+test "Batch reports own all process commands and scroll only via navigation keys" {
+    let s = long_dialog("Hot restart delivery report")
+    s.key('q',0)
+    s.key('x',terminal.MOD_CTRL)
+    s.key('p',terminal.MOD_CTRL)
+    s.key('i',0)
+    s.key('?',0)
+    s.key('j',0)
+    s.paste("r")
+    assert s.modal == "details" && s.dialog_top == 0 && s.pending.is_empty()
+    s.key(terminal.KEY_PAGE_DOWN,0)
+    assert s.dialog_top == s.menu_height()
+    s.key(terminal.KEY_END,0)
+    assert s.dialog_top == s.dialog_lines().len()-s.menu_height()
+    s.key(terminal.KEY_UP,0)
+    assert s.dialog_top == s.dialog_lines().len()-s.menu_height()-1
+    s.key(terminal.KEY_ENTER,0)
+    assert s.modal.is_empty() && s.pending.is_empty()
+}
+
+test "Operation outcome stays live through Actions, modified keys and dismissal" {
+    let v = long_dialog("Latest operation outcome")
+    v.key(terminal.KEY_END,terminal.MOD_ALT)
+    v.key(terminal.KEY_ENTER,terminal.MOD_CTRL)
+    v.key('r',terminal.MOD_ALT)
+    assert v.modal == "details" && v.dialog_top == 0
+    v.key(terminal.KEY_PAGE_DOWN,0)
+    assert v.dialog_top == v.menu_height()
+    v.key('p',terminal.MOD_CTRL)
+    assert v.modal == "actions"
+    v.report("New result")
+    v.key(terminal.KEY_ESCAPE,0)
+    assert v.modal == "details" && v.detail == "New result" && v.dialog_top == 0
+    v.key('i',0)
+    assert v.modal.is_empty() && v.pending.is_empty()
+}
+
+test "Export destination rejects invalid input, edits UTF-8 boundaries and protects pending writes" {
+    let v = dialog_console()
+    v.open_export()
+    v.key('u',terminal.MOD_CTRL)
+    v.key(terminal.KEY_ENTER,0)
+    assert v.pending.is_empty()
+    v.paste("lib/界demo.log")
+    v.key(terminal.KEY_HOME,0)
+    for _ in 0..4 { v.key(terminal.KEY_RIGHT,0) }
+    for mods in [terminal.MOD_ALT,terminal.MOD_CTRL,terminal.MOD_SUPER] {
+        v.key(terminal.KEY_DELETE,mods)
+        v.key(terminal.KEY_HOME,mods)
+    }
+    assert v.insert_at == 4 && v.path == "lib/界demo.log"
+    v.key(terminal.KEY_DELETE,0)
+    assert v.path == "lib/demo.log"
+    v.key(terminal.KEY_END,0)
+    v.paste("\n")
+    v.key(terminal.KEY_DELETE,0)
+    v.key(terminal.KEY_ENTER,0)
+    assert v.pending.is_empty() && !v.export_ready()
+    v.key(terminal.KEY_BACKSPACE,0)
+    v.key('g',0)
+    assert v.export_ready()
+    v.key(terminal.KEY_TAB,0)
+    v.key('u',terminal.MOD_CTRL)
+    v.paste("no")
+    assert v.path == "lib/demo.log"
+    v.key(terminal.KEY_ENTER,0)
+    assert string(v.pending[0],"action") == "export"
+    v.pending.clear()
+    v.saving = true
+    v.key(terminal.KEY_TAB,terminal.MOD_SHIFT)
+    v.key('u',terminal.MOD_CTRL)
+    v.key(terminal.KEY_ENTER,0)
+    assert v.path == "lib/demo.log" && v.pending.is_empty()
+    v.key(terminal.KEY_TAB,terminal.MOD_SHIFT)
+    v.key(terminal.KEY_ENTER,0)
+    assert v.modal.is_empty() && v.pending.is_empty()
+}
+
+test "Custom field navigation distinguishes Shift+Down, BackTab and exact Ctrl+u" {
+    let v = Viewer.new(parse("{}"))
+    v.page = "Configuration"
+    v.chosen = ["a"]
+    v.action("custom")
+    v.key('u',terminal.MOD_CTRL | terminal.MOD_SHIFT)
+    assert v.entry == "lib/main.dart"
+    v.key(terminal.KEY_DOWN,terminal.MOD_SHIFT)
+    assert v.custom_field == 1
+    v.key(terminal.KEY_TAB,terminal.MOD_SHIFT)
+    assert v.custom_field == 0
+    v.key('u',terminal.MOD_CTRL)
+    assert v.entry.is_empty()
+    v.paste("lib/demo.dart")
+    v.key('p',terminal.MOD_CTRL)
+    v.key(terminal.KEY_ENTER,terminal.MOD_ALT)
+    assert v.modal == "custom" && v.pending.is_empty()
+    v.key(terminal.KEY_ESCAPE,0)
+    assert v.modal.is_empty() && !v.custom
+}
+
+test "Paste clears a keyboard selection before sending literal process input" {
+    let s = dialog_console()
+    s.key('e',terminal.MOD_CTRL)
+    assert s.selecting
+    s.paste("hello")
+    assert !s.selecting && s.terminal.selection().is_none()
+    assert s.pending.len() == 1 && string(s.pending[0],"text") == "hello"
+}

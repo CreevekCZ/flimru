@@ -1,0 +1,353 @@
+namespace flimru
+
+// Deliberately disjoint from the Rust wire protocol. One owner holds the
+// workspace lock while disconnected viewers and agent clients come and go.
+priv const REQUEST_CAP: u64 = 1048576
+priv const RESPONSE_CAP: u64 = 16777216
+
+priv struct Endpoint {
+    priv root: str,
+    priv socket: str,
+    priv lock: str,
+    priv uid: u32,
+}
+
+priv fn endpoint(opts: std.json.Value, create: bool) -> Endpoint needs { std.os.Libc } fails { std.os.Errno } {
+    let uid = std.os.current_euid() ?? std.u32.MAX
+    let key = string(opts, "key")
+    if uid == std.u32.MAX || key.is_empty() { fail std.os.Errno { code: std.os.EINVAL } }
+    let base = "/tmp/flimru-blood-$uid"
+    let digest = std.crypto.sha256(key)
+    let name = std.enc.hex_str(digest[0..16])
+    if create {
+        std.os.mkdir(base, 448) catch {
+            std.os.Errno { code } => { if code != std.os.EEXIST { fail std.os.Errno { code } } },
+        }
+    }
+    let st = std.os.lstat(base)?
+    if std.sys.stat_uid(st) != uid || (std.sys.stat_mode(st) & 0xF1FF) != 0x41C0 {
+        fail std.os.Errno { code: std.os.EACCES }
+    }
+    Endpoint { root: base, socket: "$base/$name.sock", lock: "$base/$name.lock", uid }
+}
+
+priv fn same_user(fd: std.os.Fd, uid: u32) -> bool needs { std.os.Libc } {
+    let peer = std.os.unix_peer(fd) ?? return false
+    peer.uid() == uid
+}
+
+priv fn erase_if_owned(path: str, expected: std.sys.CStat) needs { std.os.Libc } {
+    let st = std.os.lstat(path) ?? return
+    if std.sys.stat_ino(st) == std.sys.stat_ino(expected) && std.sys.stat_dev(st) == std.sys.stat_dev(expected) {
+        std.os.unlink_quiet(path)
+    }
+}
+
+priv fn owner_lock(ep: Endpoint) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let directory = std.os.open(ep.root, std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow(), 0)?
+    defer std.os.close_quiet(move directory)
+    std.os.flock(directory, .Exclusive)?
+    std.os.lock_file(ep.lock)?
+}
+
+priv fn unlink_lock(ep: Endpoint, fd: std.os.Fd) needs { std.os.Libc } {
+    let directory = std.os.open(ep.root, std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow(), 0) ?? return
+    defer std.os.close_quiet(move directory)
+    std.os.flock(directory, .Exclusive) ?? return
+    let stat = fd.fstat() ?? return
+    erase_if_owned(ep.lock, stat)
+}
+
+// Use a short-lived launcher so even a persistent MCP connection can reap
+// its direct child. The detached owner is adopted when the launcher exits.
+priv fn launch_owner(opts: std.json.Value) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(string(opts, "exe"))
+    let saved = std.json.object()
+    for key in ["key", "project", "state", "flutter", "launch", "fvm", "refresh_interval", "no_project_helpers", "multi"] {
+        if opts.get_view(key).is_some() { saved.push(key, field(opts, key)) }
+    }
+    cmd.args = ["--blood-owner", put(.Null, "_bootstrap", saved.finish()).encode()]
+    cmd.timeout_ns = 2000000000
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    result.is_some()
+}
+
+priv fn daemonize(opts: std.json.Value) -> bool needs { std.sys.Process, std.os.Libc } {
+    let exe = std.os.self_path() ?? return false
+    let cmd = std.sys.command(exe)
+    cmd.args = ["--blood-owner", opts.encode()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: true,
+    }) ?? return false
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => true,
+        .Err(e) => {
+            let std.sys.IoDetachError { child: detached, error: _ } = move e
+            std.sys.IoChild.abort(move detached)
+            false
+        },
+    }
+}
+
+// A socket receives exactly one line and returns exactly one line. Neither
+// side retries an accepted request, even if a response was truncated.
+priv struct Exchange {
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv output: str = "",
+    priv sent: u64 = 0,
+    priv deadline: u64,
+}
+
+pub fn owner_now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn Exchange.send_step(mut x: Exchange, fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    let bytes: [u8] = x.output
+    let result = try std.os.send(fd, bytes[x.sent..bytes.len()])
+    match result {
+        .Ok(n) => {
+            x.sent += n
+            n != 0
+        },
+        .Err(err) => err.code == std.os.EAGAIN || err.code == std.os.EINTR,
+    }
+}
+
+priv fn Exchange.read_step(mut x: Exchange, fd: std.os.Fd, cap: u64) -> bool needs { std.os.Libc } {
+    let scratch: [u8; 16384] = [0; 16384]
+    let result = try std.os.recv(fd, mut scratch)
+    match result {
+        .Ok(n) => {
+            if n == 0 || x.input.len() + n > cap { return false }
+            x.input.push_bytes(scratch[0..n])
+            true
+        },
+        .Err(err) => err.code == std.os.EAGAIN || err.code == std.os.EINTR,
+    }
+}
+
+priv fn Exchange.ready(x: Exchange) -> bool {
+    x.input.len() > 0 && x.input.byte(x.input.len() - 1) == 10
+}
+
+priv fn query(fd: std.os.Fd, ep: Endpoint, opts: std.json.Value, req: std.json.Value) -> std.json.Value needs { std.os.Libc, std.sys.Clock } {
+    if !same_user(fd, ep.uid) { return problem("Unexpected Flimru owner identity.") }
+    let packet = put(req, "_viewer", field(opts, "viewer"))
+    if string(req, "action") == "start" {
+        let options = std.json.object()
+        for key in ["project", "flutter", "launch", "fvm", "no_project_helpers"] {
+            if opts.get_view(key).is_some() { options.push(key, field(opts, key)) }
+        }
+        packet = put(packet, "_options", options.finish())
+    }
+    let payload = packet.encode()
+    if payload.len() >= REQUEST_CAP { return problem("Flimru request is too large.") }
+    let exchange = Exchange { output: "$payload\n", deadline: owner_now_ms() + 10000 }
+    while owner_now_ms() < exchange.deadline {
+        if exchange.sent < exchange.output.len() {
+            if !exchange.send_step(fd) { return problem("Flimru socket closed while writing.") }
+        } else {
+            let before = exchange.input.len()
+            if !exchange.read_step(fd, RESPONSE_CAP) { return problem("The Flimru session owner disconnected.") }
+            if exchange.ready() {
+                let text = exchange.input.to_str() ?? return problem("Invalid Flimru response encoding.")
+                return std.json.Value.parse(text) ?? problem("Invalid Flimru response.")
+            }
+            if exchange.input.len() > before { continue }
+        }
+        std.time.sleep(std.time.millis(1))
+    }
+    problem("Flimru socket timed out.")
+}
+
+priv fn owner_absent(opts: std.json.Value, req: std.json.Value) -> std.json.Value {
+    let action = string(req, "action")
+    if !field(opts, "viewer").is_null() && action != "settings" && action != "detach" {
+        return problem("This terminal is no longer attached.")
+    }
+    if action == "sessions" && req.get_view("id").is_none() { return parse(r#"{"sessions":[]}"#) }
+    if action == "settings" || action == "detach" || action == "file-backed" { return parse("{}") }
+    problem("No retained session for this workspace. List sessions for current IDs.")
+}
+
+pub fn remote(opts: std.json.Value, req: std.json.Value) -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let action = string(req, "action")
+    let start = action == "attach" || (action == "start" && field(opts, "viewer").is_null())
+    let ep = endpoint(opts, start) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT && !start { return owner_absent(opts, req) }
+            return problem("Could not access the private Flimru socket directory ($code).")
+        },
+    }
+    let deadline = owner_now_ms() + if start { 5000 } else { 500 }
+    let spawned = false
+    loop {
+        let opened = try std.os.unix_connect_nonblocking(ep.socket)
+        match move opened {
+            .Ok(fd) => {
+                defer std.os.close_quiet(move fd)
+                return query(fd, ep, opts, req)
+            },
+            .Err(e) => {
+                if e.code != std.os.ENOENT && e.code != std.os.ECONNREFUSED && e.code != std.os.EAGAIN && e.code != std.os.EINTR && e.code != std.os.EINPROGRESS {
+                    return problem("Could not connect to the Flimru owner (${e.code}).")
+                }
+                if !start && (e.code == std.os.ENOENT || e.code == std.os.ECONNREFUSED) {
+                    if !(std.os.exists(ep.lock) ?? true) { return owner_absent(opts, req) }
+                    match try owner_lock(ep) {
+                        .Ok(fd) => {
+                            unlink_lock(ep, fd)
+                            std.os.close_quiet(move fd)
+                            return owner_absent(opts, req)
+                        },
+                        .Err(_) => {},
+                    }
+                }
+            },
+        }
+        if start && !spawned {
+            if !launch_owner(opts) { return problem("Could not start the Flimru session owner.") }
+            spawned = true
+        }
+        if owner_now_ms() >= deadline {
+            if !(std.os.exists(ep.lock) ?? true) { return problem("Could not start the Flimru owner. Check permission to open a local Unix socket.") }
+            return problem("The Flimru owner holds the lock but its socket is unreachable.")
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+}
+
+priv struct Client {
+    priv fd: std.os.Fd,
+    priv io: Exchange,
+}
+
+priv fn accept_clients(listener: std.os.Fd, uid: u32, mut clients: Vec<Client>) needs { std.os.Libc, std.sys.Clock } {
+    while clients.len_linear() < 16 {
+        let fd = std.os.unix_accept(listener) ?? break
+        if !same_user(fd, uid) || (try std.os.set_nonblocking(fd)).is_err() {
+            std.os.close_quiet(move fd)
+            continue
+        }
+        clients.push_linear(Client { fd: move fd, io: Exchange { deadline: owner_now_ms() + 2000 } })
+    }
+}
+
+priv fn client_step(mut c: Client, mut host: Runtime) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, pty.PtySys } {
+    if owner_now_ms() >= c.io.deadline { return false }
+    if c.io.output.is_empty() {
+        if !c.io.read_step(c.fd, REQUEST_CAP) { return false }
+        if !c.io.ready() { return true }
+        let payload = c.io.input.to_str() ?? return false
+        let request = std.json.Value.parse(payload) ?? return false
+        let message = host.handle(request).encode()
+        c.io.output = if message.len() >= RESPONSE_CAP { "{\"error\":\"Flimru response is too large.\"}\n" } else { "$message\n" }
+        c.io.deadline = owner_now_ms() + 8000
+        if host.shutting_down() { return true }
+    }
+    c.io.send_step(c.fd) && c.io.sent < c.io.output.len()
+}
+
+priv fn listen(ep: Endpoint) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.exists(ep.socket)? {
+        let last = std.os.lstat(ep.socket)?
+        if std.sys.stat_uid(last) != ep.uid || (std.sys.stat_mode(last) & 0xF000) != 0xC000 {
+            fail std.os.Errno { code: std.os.EACCES }
+        }
+        match try std.os.unix_connect_nonblocking(ep.socket) {
+            .Ok(socket) => {
+                std.os.close_quiet(move socket)
+                fail std.os.Errno { code: std.os.EADDRINUSE }
+            },
+            .Err(e) => {
+                if e.code != std.os.ECONNREFUSED { fail e }
+                erase_if_owned(ep.socket, last)
+            },
+        }
+    }
+    std.os.unix_listen_with_mode(ep.socket, 16, 384)?
+}
+
+priv fn vm_worker(inbox: std.sync.Channel<std.json.Value>, replies: std.sync.Channel<std.json.Value>) needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    while !inbox.is_closed() {
+        let job = inbox.recv() ?? break
+        if inbox.is_closed() { break }
+        let vm = vm_update(job, field(job,"vm"), string(job,"reported"), string(job,"command"))
+        let response = put(put(.Null, "id", field(job,"id")), "vm", vm)
+        if replies.send(response).is_err() { break }
+    }
+}
+
+pub fn owner(opts: std.json.Value) -> u8 needs { std.tasks.Tasks, http.Client, std.sys.Signals, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, pty.PtySys } {
+    if field(opts, "_bootstrap").is_object() {
+        return if daemonize(field(opts, "_bootstrap")) { 0 } else { 1 }
+    }
+    let inbox = std.sync.Channel.new<std.json.Value>(8)
+    let replies = std.sync.Channel.new<std.json.Value>(8)
+    let result = scope {
+        let worker = fork { vm_worker(inbox, replies) }
+        // The listener's scope releases both endpoint files and descriptors
+        // before a successful Quit can reach the viewer. An immediate relaunch
+        // must never reconnect to the owner that just acknowledged Quit.
+        let final_reply: Vec<Client> = Vec.new_linear()
+        let code = serve_owner(opts, inbox, replies, mut final_reply)
+        for peer in move final_reply {
+            while peer.io.sent < peer.io.output.len() && owner_now_ms() < peer.io.deadline {
+                if !peer.io.send_step(peer.fd) { break }
+                if peer.io.sent < peer.io.output.len() { std.tasks.sleep(std.time.millis(1)) ?? break }
+            }
+            let Client { fd, io: _ } = move peer
+            std.os.close_quiet(move fd)
+        }
+        std.sync.Channel.close(inbox)
+        std.sync.Channel.close(replies)
+        std.tasks.Task.join_ok(move worker)
+        code
+    }
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move replies)
+    result
+}
+
+priv fn serve_owner(opts: std.json.Value, inbox: std.sync.Channel<std.json.Value>, replies: std.sync.Channel<std.json.Value>, mut final_reply: Vec<Client>) -> u8 needs { std.sys.Signals, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, pty.PtySys } {
+    let ep = endpoint(opts, true) ?? return 1
+    let lock = owner_lock(ep) ?? return 1
+    defer std.os.close_quiet(move lock)
+    defer unlink_lock(ep, lock)
+    let listener = listen(ep) ?? return 1
+    defer std.os.close_quiet(move listener)
+    let identity = std.os.lstat(ep.socket) ?? return 1
+    defer erase_if_owned(ep.socket, identity)
+    std.os.set_nonblocking(listener) ?? return 1
+    let signals = std.sys.Signals.open([.Term, .Int, .Hup]) ?? return 1
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let clients: Vec<Client> = Vec.new_linear()
+    let runtime = Runtime.open(opts)
+    loop {
+        if (std.sys.Signals.try_recv(signals) ?? .None).is_some() {
+            runtime.shutdown()
+            break
+        }
+        accept_clients(listener, ep.uid, mut clients)
+        let previous = std.mem.replace(mut clients, Vec.new_linear<Client>())
+        for c in move previous {
+            if !runtime.shutting_down() && client_step(mut c, mut runtime) {
+                if runtime.shutting_down() { final_reply.push_linear(move c) }
+                else { clients.push_linear(move c) }
+            } else {
+                let Client { fd, io: _ } = move c
+                std.os.close_quiet(move fd)
+            }
+        }
+        if runtime.shutting_down() || (runtime.pump() && clients.is_empty_linear()) { break }
+        runtime.monitor(inbox, replies)
+        if clients.is_empty_linear() {
+            let _ = std.os.term_poll(listener.borrow().raw_fd(), 1, 10)
+        } else { std.time.sleep(std.time.millis(1)) }
+    }
+    for c in move clients {
+        let Client { fd, io: _ } = move c
+        std.os.close_quiet(move fd)
+    }
+    Runtime.close(move runtime)
+    0
+}

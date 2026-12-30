@@ -1,0 +1,178 @@
+namespace flimru
+
+// Freeze labels at capture. Export receives only the captured text, never an SDK command or env.
+pub struct ViewExport {
+    workspace: str,
+    destination: str,
+    text: str,
+}
+
+pub struct ViewExports {
+    requests: std.sync.Channel<ViewExport>,
+    messages: std.sync.Channel<std.json.Value>,
+    cancel: std.sync.Atomic<bool>,
+}
+
+pub fn ViewExports.new() -> ViewExports {
+    ViewExports {
+        requests: std.sync.Channel.new<ViewExport>(1),
+        messages: std.sync.Channel.new<std.json.Value>(1),
+        cancel: std.sync.Atomic.new(false),
+    }
+}
+
+pub fn ViewExports.close(e: ViewExports) {
+    e.cancel.store(true,.Release)
+    std.sync.Channel.close(e.requests)
+    std.sync.Channel.close(e.messages)
+}
+
+pub fn ViewExports.release(move e: ViewExports) {
+    std.sync.Channel.release(move e.requests)
+    std.sync.Channel.release(move e.messages)
+}
+
+priv fn export_label(raw: str) -> str {
+    let count: u64 = 0
+    let label = ""
+    for c in raw.chars() {
+        if count == 256 { break }
+        count += 1
+        if c < 32 || (c >= 127 && c <= 159) || "/\\:*?\"<>|.".contains(view_scalar(c)) { continue }
+        std.text.push_char(mut label,c)
+    }
+    label[0..label.floor_char_boundary(std.num.min(256,label.len()))].trim().clone()
+}
+
+priv fn export_filename(raw: str, fallback: str) -> str {
+    let label = export_label(raw)
+    if label.is_empty() { return fallback.clone() }
+    let count: u64 = 0
+    let result = ""
+    let sep = false
+    for c in label.chars() {
+        if count == 48 { break }
+        count += 1
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
+            if sep { result.push("-") }
+            sep = false
+            std.text.push_char(mut result,c)
+        } else { sep = !result.is_empty() }
+    }
+    if result.is_empty() { "console" } else { result }
+}
+
+priv fn export_path_ok(path: str) -> bool {
+    if path.is_empty() || path.len() > 4096 { return false }
+    for c in path.chars() { if c < 32 || (c >= 127 && c <= 159) { return false } }
+    true
+}
+
+pub fn Viewer.freeze_source(mut s: Viewer) {
+    s.captured = s.clock
+    s.source = s.session.clone()
+}
+
+pub fn Viewer.open_export(mut s: Viewer) {
+    if s.saving { s.report("A console export is already pending."); return }
+    if !s.received { s.report("Console snapshot is not ready."); return }
+    s.clear_selection()
+    if !s.review { s.freeze_source() }
+    let root = string(s.source,"workspace")
+    s.export_root = if root.is_empty() { string(s.catalog,"workspace") } else { root }
+    let device = export_filename(string(field(s.source,"device"),"name"),"console")
+    let config = export_filename(string(s.source,"configuration"),"run")
+    let filename = "flimru-${s.captured}-$device-$config-${number(s.opts,"viewer")}-${s.sequence}.txt"
+    s.sequence += 1
+    s.modal = "export"
+    s.detail = ""
+    s.path = std.path.join(s.export_root,"flimru-logs/$filename")
+    if !export_path_ok(s.path) { s.path = ""; s.detail = "Enter a new destination." }
+    s.insert_at = s.path.len()
+    s.export_focus = 0
+}
+
+pub fn Viewer.export_ready(s: Viewer) -> bool {
+    s.modal == "export" && !s.saving && !s.path.is_empty() && !s.detail.starts_with("Input rejected") && s.width >= 34 && s.height >= 12
+}
+
+pub fn Viewer.submit_export(mut s: Viewer, e: ViewExports) {
+    if !s.export_ready() { return }
+    let path = if s.path.starts_with("/") { s.path.clone() } else { std.path.join(s.export_root,s.path) }
+    if !export_path_ok(s.path) || !export_path_ok(path) || !s.export_root.starts_with("/") || !export_path_ok(s.export_root) {
+        s.detail = "Enter a valid destination."
+        return
+    }
+    let text = "flimru retained console snapshot\nCaptured: ${s.captured} UTC Unix seconds\n"
+    for pair in [("Device",string(field(s.source,"device"),"name")),("Configuration",string(s.source,"configuration")),("Outcome",string(s.source,"outcome"))] {
+        let (key,raw) = pair
+        let label = export_label(raw)
+        if !label.is_empty() { text.push("$key: $label\n") }
+    }
+    text.push("\n")
+    text.push(s.plain)
+    if !s.plain.is_empty() && !s.plain.ends_with("\n") { text.push("\n") }
+    if text.len() > 16777216 { s.detail = "Console export including its header exceeds 16 MiB."; return }
+    let request = ViewExport { workspace: s.export_root.clone(), destination: path, text }
+    e.cancel.store(false,.Release)
+    if e.requests.try_send(move request).is_err() { s.detail = "Another export is pending."; return }
+    s.saving = true
+    s.detail = "Saving"
+}
+
+pub fn Viewer.poll_export(mut s: Viewer, e: ViewExports) -> bool {
+    if !s.saving { return false }
+    let visible = s.modal == "export"
+    let covered = s.modal == "quit" && s.confirm_over == "export"
+    if !visible && !covered { e.cancel.store(true,.Release) }
+    let .Ok(reply) = e.messages.try_recv() else { return false }
+    s.saving = false
+    let err = string(reply,"error")
+    if !err.is_empty() {
+        if visible || covered { s.detail = err.clone(); s.export_focus = 0 }
+        s.report(err)
+    } else {
+        if visible { s.modal = "" }
+        if covered { s.confirm_over = "" }
+        s.report("Saved console log to ${string(reply,"path")} (${number(reply,"bytes")} bytes).")
+    }
+    true
+}
+
+// Publish a fully written private inode on the destination volume. Even a dangling symlink
+// must prevent publication. Removing the temporary name never removes the destination.
+pub fn write_export(job: ViewExport, cancel: std.sync.Atomic<bool>) -> std.json.Value needs { std.sys.Fs, std.os.Libc } {
+    let cancelled = "Console log export cancelled."
+    if cancel.load(.Acquire) { return problem(cancelled) }
+    let parent = std.path.parent(job.destination) ?? return problem("Destination needs a directory.")
+    let name = std.path.file_name(job.destination) ?? return problem("Destination needs a filename.")
+    if parent == std.path.join(job.workspace,"flimru-logs") {
+        std.sys.Fs.make_dir_all(parent) ?? return problem("Could not create flimru-logs.")
+    }
+    let directory = std.path.resolve(parent) ?? return problem("Could not open destination directory.")
+    let path = std.path.join(directory,name)
+    let temp = std.path.join(directory,".flimru-export-${std.perf.now_ns()}.partial")
+    let fd = std.os.open(temp,std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL,384) ?? return problem("Could not create temporary export.")
+    defer std.os.unlink_quiet(temp)
+    defer std.os.close_quiet(move fd)
+    let bytes: [u8] = job.text
+    let at: u64 = 0
+    while at < bytes.len() {
+        if cancel.load(.Acquire) { return problem(cancelled) }
+        let next = std.num.min(bytes.len(),at+65536)
+        std.os.write_all(fd,bytes[at..next]) ?? return problem("Could not write export.")
+        at = next
+    }
+    std.os.sync(fd) ?? return problem("Could not sync export.")
+    if cancel.load(.Acquire) { return problem(cancelled) }
+    std.os.link(temp,path) ?? return problem("Could not publish export. Destination must not exist.")
+    put(put(.Null,"path",.Str(path)),"bytes",.from_u64(bytes.len()))
+}
+
+pub fn ViewExports.run(e: ViewExports) needs { std.sys.Fs, std.os.Libc } {
+    while !e.requests.is_closed() {
+        let job = e.requests.recv() ?? break
+        let reply = write_export(job,e.cancel)
+        if e.messages.try_send(move reply).is_err() { break }
+    }
+}

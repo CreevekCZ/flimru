@@ -1,0 +1,242 @@
+namespace flimru
+
+// JSONC adds comments and trailing commas only. Preserve quoted JSON bytes.
+pub fn jsonc(raw: str) -> std.json.Value {
+    let n = raw.len()
+    let i: u64 = 0
+    if raw.starts_with("\u{feff}") { i = 3 }
+    let out = std.bytes.Bytes.new()
+    let pending = false
+    let quoted = false
+    let prior: u8 = 0
+    while i < n {
+        let c = raw.byte(i)
+        i += 1
+        if quoted {
+            out.push_byte(c)
+            if c == 92 && i < n {
+                out.push_byte(raw.byte(i))
+                i += 1
+            } else if c == 34 { quoted = false }
+            continue
+        }
+        if c == 47 && i < n {
+            if raw.byte(i) == 47 {
+                while i < n && raw.byte(i) != 10 && raw.byte(i) != 13 { i += 1 }
+                out.push_byte(32)
+                continue
+            }
+            if raw.byte(i) == 42 {
+                i += 1
+                while i + 1 < n && !(raw.byte(i) == 42 && raw.byte(i + 1) == 47) { i += 1 }
+                if i + 1 >= n { return .Null }
+                i += 2
+                out.push_byte(32)
+                continue
+            }
+        }
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            out.push_byte(c)
+            continue
+        }
+        if c == 44 && (prior == 91 || prior == 123 || prior == 44) { return .Null }
+        prior = c
+        if pending && c != 93 && c != 125 { out.push_byte(44) }
+        pending = c == 44
+        if !pending { out.push_byte(c) }
+        quoted = c == 34
+    }
+    if pending { return .Null }
+    std.json.Value.parse_bytes(out.view_of()) ?? .Null
+}
+
+pub fn expand_vars(text: str, root: str) -> std.json.Value needs { std.sys.Env } {
+    let out = ""
+    let pos: u64 = 0
+    loop {
+        let start = text.find_from(r"${", pos) ?? text.len()
+        out.push(text[pos..start])
+        if start == text.len() { break }
+        let end = text.find_from("}", start + 2) ?? text.len()
+        if end == text.len() { return problem("Unterminated VS Code variable substitution") }
+        let key = text[start + 2..end]
+        if key == "workspaceFolder" || key == "workspaceRoot" {
+            out.push(root)
+        } else if key == "workspaceFolderBasename" {
+            let name = std.path.file_name(root) ?? ""
+            if name.is_empty() { return problem("workspaceFolderBasename is unavailable for this workspace") }
+            out.push(name)
+        } else if key.starts_with("env:") {
+            let name = key[4..key.len()].clone()
+            if name.is_empty() { return problem("Environment variable name is empty") }
+            let .Some(v) = std.sys.Env.var(name) else {
+                return problem("Environment variable '$name' is missing or not UTF-8")
+            }
+            out.push(v)
+        } else {
+            let expr = text[start..end + 1]
+            return problem("Unsupported VS Code variable '$expr'")
+        }
+        pos = end + 1
+    }
+    if out.contains("\0") { return problem("Value contains a NUL character") }
+    .Str(out)
+}
+
+priv fn substantive(v: std.json.Value) -> bool {
+    if v.is_null() { return false }
+    if v is .Bool(b) { return b }
+    if v is .Str(s) { return !s.is_empty() }
+    v.is_number() || v.len() != 0
+}
+
+priv fn launch_entry(src: std.json.Value, root: str, label: str, mut warnings: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Env } {
+    if !src.is_object() { return problem("entry must be an object") }
+    for key in ["type", "request"] {
+        let v = field(src, key)
+        if v.is_null() { continue }
+        let .Str(value) = v else { return problem("$key must be a string") }
+        if key == "type" && value != "dart" { return problem("unsupported debugger type; type must be dart") }
+        if key == "request" && value != "launch" { return problem("unsupported request; request must be launch") }
+    }
+    for key in ["customTool", "customToolReplacesArgs", "vmAdditionalArgs", "dartAdditionalArgs"] {
+        if substantive(field(src, key)) {
+            return problem("$key is not supported; this configuration cannot be launched faithfully")
+        }
+    }
+    warnings_for(src, label, mut warnings)
+    let cfg = std.json.object()
+    for key in ["name", "cwd", "program"] {
+        let v = field(src, key)
+        if v.is_null() { continue }
+        let .Str(value) = v else { return problem("$key must be a string") }
+        if value.trim().is_empty() { return problem("$key must not be empty") }
+        let expanded = expand_vars(value, root)
+        let .Str(item) = expanded else { return expanded }
+        if key == "name" && item.trim().is_empty() { return problem("name must not be empty") }
+        cfg.push(key, expanded)
+    }
+    if field(src, "name").is_null() { cfg.push("name", .Str(label.clone())) }
+    let args: Vec<std.json.Value> = []
+    let tool_args: Vec<std.json.Value> = []
+    for key in ["args", "toolArgs"] {
+        let v = field(src, key)
+        if v.is_null() { continue }
+        if !v.is_array() { return problem("$key must be an array of strings") }
+        let i: u64 = 0
+        for arg in array(v) {
+            let .Str(value) = arg else { return problem("${key}[$i] must be a string") }
+            let expanded = expand_vars(value, root)
+            if !expanded.is_str() {
+                let reason = string(expanded, "error")
+                return problem("Could not expand ${key}[$i]: $reason")
+            }
+            if key == "args" { args.push(expanded) }
+            else { tool_args.push(expanded) }
+            i += 1
+        }
+    }
+    for arg in args { tool_args.push(arg.clone()) }
+    cfg.push("args", list(tool_args))
+    for key in ["flutterMode", "deviceId", "preLaunchTask"] {
+        let v = field(src, key)
+        if v.is_null() { continue }
+        let .Str(value) = v else { return problem("$key must be a string") }
+        if key == "flutterMode" {
+            if !valid_mode(value) { return problem("unsupported flutterMode; use debug, profile, or release") }
+            cfg.push(key, v)
+        } else if key == "preLaunchTask" && value == r"${defaultBuildTask}" {
+            cfg.push(key, v)
+        } else {
+            let expanded = expand_vars(value, root)
+            if !expanded.is_str() { return expanded }
+            cfg.push(key, expanded)
+        }
+    }
+    let run_on_device = field(src, "runTestsOnDevice")
+    if !run_on_device.is_null() && !run_on_device.is_bool() { return problem("runTestsOnDevice must be a boolean") }
+    cfg.push("runTestsOnDevice", run_on_device)
+    let env = field(src, "env")
+    let vars = std.json.object()
+    if env is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if key.is_empty() || key.contains("=") || key.contains("\0") { return problem("env contains an invalid variable name") }
+            let v = values[i]
+            if v.is_null() { return problem("env variable '$key' is null; removing inherited environment variables is not supported") }
+            if !(v.is_str() || v.is_bool() || v.is_number()) { return problem("env variable '$key' must be a string, boolean, or number") }
+            let expanded = expand_vars(v.as_str() ?? v.encode(), root)
+            if !expanded.is_str() { return expanded }
+            vars.push(key, expanded)
+        }
+    } else if !env.is_null() { return problem("env must be an object") }
+    cfg.push("env", vars.finish())
+    let entry = cfg.finish()
+    if field(entry, "deviceId").is_str() && string(entry, "deviceId").trim().is_empty() { return problem("deviceId must not be empty") }
+    let cwd = std.path.join(root, string(entry, "cwd"))
+    let program = string(entry, "program")
+    let path = if program == "test" || program.is_empty() { program } else { std.path.join(cwd, program) }
+    put(put(entry, "cwd", .Str(cwd)), "program", .Str(path))
+}
+
+priv fn warnings_for(src: std.json.Value, label: str, mut warnings: Vec<std.json.Value>) {
+    if src is .Object { keys, .. } {
+        let sorted: Vec<str> = []
+        for i in 0..keys.len() { sorted.push(keys[i].clone()) }
+        sorted.sort()
+        for key in sorted {
+            match key {
+                "name" | "type" | "request" | "cwd" | "program" | "args" | "toolArgs" | "env" | "flutterMode" | "deviceId" | "preLaunchTask" | "runTestsOnDevice" | "presentation" => {},
+                _ => warnings.push(.Str("$label: unsupported field '$key' is ignored.")),
+            }
+        }
+    }
+}
+
+priv fn launch_entries(raw: str, root: str) -> std.json.Value needs { std.sys.Env } {
+    let data = jsonc(raw)
+    let invalid = "Launch configuration file contains invalid JSONC or an invalid catalog structure."
+    let .Some(configs) = data.get_view("configurations") else { return problem(invalid) }
+    if !configs.is_array() { return problem(invalid) }
+    let entries: Vec<std.json.Value> = []
+    let warnings: Vec<std.json.Value> = []
+    for i in 0..configs.len() {
+        let .Some(src) = configs.at_view(i) else { return problem(invalid) }
+        let index = i + 1
+        let label = field(src, "name").as_str() ?? "Configuration $index"
+        // A name alone selects the workspace's implicit defaults. Keep the
+        // label compact and expand it only for launch or shared assessment.
+        if src.is_object() && src.len() == 1 && field(src,"name").is_str()
+            && !label.trim().is_empty() && !label.contains(r"${") && !label.contains("\0") {
+            entries.push(.Str(label))
+            continue
+        }
+        let local: Vec<std.json.Value> = []
+        let entry = launch_entry(src, root, label, mut local)
+        if !local.is_empty() {
+            for warning in local { warnings.push(warning.clone()) }
+            entry = put(entry, "warnings", list(local))
+        }
+        let err = string(entry, "error")
+        if !err.is_empty() { warnings.push(.Str("Skipped $label: $err")) }
+        entries.push(put(entry, "label", .Str(label.clone())))
+    }
+    let file_warnings: Vec<std.json.Value> = []
+    let compounds = field(data, "compounds")
+    if data.get_view("compounds").is_some() && (!compounds.is_array() || compounds.len() > 0) {
+        let warning = "Compound launch configurations are not supported."
+        warnings.push(.Str(warning.clone()))
+        file_warnings.push(.Str(warning))
+    }
+    let o = std.json.object()
+    o.push("entries", list(entries))
+    o.push("warnings", list(warnings))
+    o.push("file_warnings", list(file_warnings))
+    o.push("source", .Str("launch_file"))
+    o.push("revision", .Str(std.enc.hex_str(std.crypto.sha256(raw))))
+    o.finish()
+}
+
+priv fn valid_mode(mode: str) -> bool {
+    mode == "debug" || mode == "profile" || mode == "release"
+}

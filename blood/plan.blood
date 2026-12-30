@@ -1,0 +1,308 @@
+namespace flimru
+
+priv fn relative_program(entry: std.json.Value) -> str {
+    let path = string(entry, "program")
+    let cwd = string(entry, "cwd")
+    let prefix = if cwd.ends_with("/") { cwd } else { "$cwd/" }
+    if path.starts_with(prefix) { path[prefix.len()..path.len()].clone() } else { path }
+}
+
+priv fn test_entry(entry: std.json.Value) -> bool {
+    let path = relative_program(entry)
+    let parts = path.split("/")
+    parts.contains("test") || parts.contains("integration_test") || path.ends_with("_test.dart")
+}
+
+priv fn needs_device(entry: std.json.Value) -> bool {
+    !test_entry(entry) || flag(entry, "runTestsOnDevice") || relative_program(entry).split("/").contains("integration_test")
+}
+
+priv fn mode_flag(arg: str) -> str {
+    match arg {
+        "--debug" | "--debug=true" => "debug",
+        "--profile" | "--profile=true" => "profile",
+        "--release" | "--release=true" => "release",
+        _ => "",
+    }
+}
+
+priv fn app_options(entry: std.json.Value) -> Vec<str> {
+    let options: Vec<str> = []
+    for arg in array(field(entry, "args")) {
+        let v = arg.as_str() ?? ""
+        if v == "--" { break }
+        options.push(v)
+    }
+    options
+}
+
+priv fn effective_mode(entry: std.json.Value) -> str {
+    let mode = string(entry, "flutterMode")
+    if !mode.is_empty() { return mode }
+    for option in app_options(entry) {
+        let value = mode_flag(option)
+        if !value.is_empty() { return value }
+    }
+    "debug"
+}
+
+priv fn launch_flavor(args: Vec<str>) -> str {
+    let flavor = ""
+    for i in 0..args.len() {
+        let token = args[i]
+        if token.starts_with("--flavor=") { flavor = token[9..token.len()].clone() }
+        else if token == "--flavor" && i + 1 < args.len() && !args[i + 1].starts_with("-") {
+            flavor = args[i + 1].clone()
+        }
+    }
+    flavor
+}
+
+priv fn hot_reason(entry: std.json.Value, helper: bool, mode: str, args: Vec<str>) -> str {
+    if helper { return "custom runner hot-command support is unknown" }
+    if test_entry(entry) { return "test runs do not support these app hot commands" }
+    if mode == "profile" { return "profile runs are excluded from batch hot commands" }
+    if mode == "release" { return "release runs do not support hot commands" }
+    if args.contains("--no-hot") || args.contains("--hot=false") { return "hot mode was disabled at launch" }
+    if args.contains("--machine") || args.contains("--machine=true") { return "machine mode requires the Flutter daemon protocol" }
+    if args.contains("--no-resident") || args.contains("--resident=false") { return "nonresident runs do not accept terminal hot commands" }
+    if args.contains("--trace-startup") || args.contains("--trace-startup=true") { return "startup tracing disables hot commands" }
+    ""
+}
+
+// All options after the first -- are verbatim application arguments.
+priv fn flutter_argv(entry: std.json.Value, device: str, helper: bool, prefix: std.json.Value) -> std.json.Value {
+    let options = app_options(entry)
+    let forwarded: Vec<str> = []
+    let i: u64 = 0
+    let explicit = string(entry, "flutterMode")
+    let has_mode = false
+    let mode = explicit.clone()
+    while i < options.len() {
+        let arg = options[i]
+        i += 1
+        if arg == "-d" || arg == "--device-id" {
+            if i == options.len() || options[i].is_empty() || options[i].starts_with("-") { return .Null }
+            i += 1
+            continue
+        }
+        if arg == "-d=" || arg == "--device-id=" { return .Null }
+        if arg.starts_with("-d") || arg.starts_with("--device-id=") { continue }
+        let m = mode_flag(arg)
+        if !m.is_empty() {
+            if !mode.is_empty() && mode != m { return .Null }
+            mode = m
+            has_mode = true
+        }
+        forwarded.push(arg.clone())
+    }
+    let argv: Vec<std.json.Value> = []
+    let tests = test_entry(entry)
+    if helper {
+        argv.push(.Str(std.path.join(string(entry, "workspace"), "scripts/run_mac_designed_for_ipad.sh")))
+    } else {
+        for p in array(prefix) { argv.push(p.clone()) }
+        argv.push(.Str(if tests { "test" } else { "run" }))
+        if needs_device(entry) {
+            argv.push(.Str("--device-id"))
+            argv.push(.Str(device.clone()))
+        }
+    }
+    if !explicit.is_empty() && !has_mode { argv.push(.Str("--$explicit")) }
+    let program = string(entry, "program")
+    if !program.is_empty() && program != "test" {
+        if !tests { argv.push(.Str("--target")) }
+        argv.push(.Str(program))
+    }
+    for arg in forwarded { argv.push(.Str(arg.clone())) }
+    let all = array(field(entry, "args"))
+    for j in options.len()..all.len() { argv.push(all[j].clone()) }
+    list(argv)
+}
+
+priv fn custom_entry(root: str, request: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let path = field(request, "entry").as_str() ?? "lib/main.dart"
+    let mode = field(request, "mode").as_str() ?? "debug"
+    if !valid_mode(mode) { return problem("Choose debug, profile or release mode.") }
+    let bad_entry = "Choose an existing workspace-relative .dart entry point inside this project."
+    for ch in path.chars() {
+        let c: u32 = ch
+        if c < 32 || (c >= 127 && c <= 159) { return problem(bad_entry) }
+    }
+    if path.starts_with("/") || path.contains("\\") || !path.ends_with(".dart") || (std.path.file_name(path) ?? "") == ".dart" || path.split("/").contains("..") || !inside_project(root, path) {
+        return problem(bad_entry)
+    }
+    let entry = std.path.normalize(path)
+    if entry.starts_with("-") { return problem("An entry point cannot start with a dash.") }
+    let flavor = string(request, "flavor")
+    let label = "Custom · $entry · $mode"
+    if !field(request, "flavor").is_null() {
+        let bad_flavor = "Flavor must start with a letter or digit and use only letters, digits, dots, underscores or dashes."
+        if flavor.is_empty() { return problem(bad_flavor) }
+        for i in 0..flavor.len() {
+            let b = flavor.byte(i)
+            if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && (i == 0 || (b != 45 && b != 95 && b != 46)) {
+                return problem(bad_flavor)
+            }
+        }
+        label.push(" · $flavor")
+    }
+    let config = simple_entry(root, AppEntry { label, entry, mode, flavor })
+    if test_entry(config) { return problem("Choose an app entry point. Use a launch configuration for tests.") }
+    config
+}
+
+priv fn expand_entry(root: str, entry: std.json.Value) -> std.json.Value {
+    let .Str(label) = entry else { return entry.clone() }
+    let config = std.json.object()
+    config.push("name",.Str(label.clone()))
+    config.push("label",.Str(label.clone()))
+    config.push("cwd",.Str(root.clone()))
+    config.push("args",list([]))
+    config.push("env",std.json.object().finish())
+    config.finish()
+}
+
+priv fn pick_launch(root: str, data: std.json.Value, request: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let has_name = !field(request, "config").is_null()
+    let has_index = !field(request, "config_index").is_null()
+    let custom = !field(request, "entry").is_null() || !field(request, "mode").is_null() || !field(request, "flavor").is_null()
+    if custom {
+        if has_name || has_index { return problem("Use entry, mode or flavor separately from config and config_index.") }
+        return custom_entry(root, request)
+    }
+    let .Some(entries) = data.get_view("entries") else { return problem("The chosen configuration could not be loaded.") }
+    if has_name && !has_index {
+        let worktree = request.get_view("expected_flavor").is_some()
+        let name = string(request,"config")
+        let found: std.json.Value = .Null
+        for i in 0..entries.len() {
+            let .Some(e) = entries.at_view(i) else { continue }
+            if (e.as_str() ?? string(e,"label")) == name {
+                if worktree && !found.is_null() { return problem("Configuration $name is ambiguous in this worktree.") }
+                if !found.is_null() { return problem("Configuration name is ambiguous. List launch targets and select its one-based configuration index.") }
+                found = expand_entry(root,e)
+            }
+        }
+        if worktree && found.is_null() { return problem("Configuration $name not found in this worktree.") }
+        if found.is_null() { return problem("Unknown configuration name. List launch targets for its exact name or index.") }
+        return found
+    }
+    if has_index && !has_name {
+        let n = number(request, "config_index")
+        if n == 0 || n > entries.len() { return problem("Unknown configuration index. List launch targets for current one-based indexes.") }
+        return expand_entry(root,entries.at(n-1) ?? .Null)
+    }
+    if !has_name && !has_index && string(data, "source") != "launch_file" {
+        return entries.at(0) ?? problem("No lib/main.dart. Supply an entry point or create .vscode/launch.json.")
+    }
+    problem("Choose a config, a config_index or validated one-off launch options.")
+}
+
+priv fn launch_reasons(cfg: std.json.Value, root: str) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } {
+    let reason = string(cfg, "error")
+    if !reason.is_empty() { return [.Str(reason)] }
+    let errors: Vec<std.json.Value> = []
+    if !file_kind(string(cfg, "cwd"), .Dir) {
+        errors.push(.Str("cwd is not an existing directory. Correct cwd or create the directory."))
+    }
+    let label = string(cfg, "preLaunchTask")
+    if !label.is_empty() {
+        let tasks = resolved_tasks(root, label)
+        if tasks.is_object() { errors.push(field(tasks, "error")) }
+    }
+    if flutter_argv(cfg, "selected-device", false, .Null).is_null() {
+        errors.push(.Str("Invalid Flutter arguments. Check device flag values and conflicting debug/profile/release modes."))
+    }
+    errors
+}
+
+priv fn incompatibilities(cfg: std.json.Value, device: std.json.Value, platforms: Vec<str>, helper: bool) -> Vec<str> {
+    let reasons: Vec<str> = []
+    let id = string(device, "id")
+    let pin = string(cfg, "deviceId")
+    if needs_device(cfg) && platform_blocked(platforms, device) {
+        let platform = platform_for(device)
+        reasons.push("Incompatible device. This Flutter project does not support $platform. Choose another device or enable that platform in the project.")
+    }
+    if !pin.is_empty() && pin != id { reasons.push("deviceId pins a different target. Select that target or correct deviceId.") }
+    if id == "flutter-tester" && needs_device(cfg) { reasons.push("This configuration needs a device. Select a physical device or emulator.") }
+    if !test_entry(cfg) && effective_mode(cfg) != "debug" && field(device, "supported_modes").len() == 1 {
+        reasons.push("This device supports debug mode only. Choose Debug or another device.")
+    }
+    if helper && id == "mac-designed-for-ipad" && test_entry(cfg) { reasons.push("The Designed for iPad runner does not support tests.") }
+    reasons
+}
+
+priv fn ipad_helper(opts: std.json.Value) -> bool needs { std.sys.Fs } {
+    !flag(opts, "no_project_helpers") && file_kind(std.path.join(string(opts, "project"), "scripts/run_mac_designed_for_ipad.sh"), .File)
+}
+
+pub fn plan(opts: std.json.Value, targets: std.json.Value, request: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    if !string(targets, "error").is_empty() { return targets.clone() }
+    let root = string(opts, "project")
+    if root != string(targets, "workspace") { return problem("Launch targets belong to a different workspace.") }
+    let data = load_launch(root, string(opts, "launch"))
+    if !string(data, "error").is_empty() {
+        let fallback = field(opts,"_fallback")
+        if !fallback.is_object() || opts.get_view("viewer").is_none() { return data }
+        data = fallback
+    }
+    let revision = field(data, "revision")
+    let stale = "Launch configurations changed. Select a configuration to run."
+    if field(targets, "revision").is_str() && field(targets, "revision") != revision { return problem(stale) }
+    if field(request, "expected_revision").is_str() && field(request, "expected_revision") != revision { return problem(stale) }
+    let selected = pick_launch(root, data, request)
+    if field(request, "expected_config").is_str() && field(request, "expected_config") != field(selected, "label") {
+        return problem(stale)
+    }
+    if !string(selected, "error").is_empty() && field(selected, "label").is_null() { return selected }
+    let device_id = string(request, "device")
+    let d: std.json.Value = .Null
+    for row in array(field(targets, "devices")) {
+        if string(row, "id") == device_id { d = row.clone() }
+    }
+    if d.is_null() { return problem("Unknown device ID. List launch targets for exact IDs and wait for device discovery if needed.") }
+    let issues: Vec<str> = []
+    for reason in launch_reasons(selected, root) { issues.push(reason.as_str() ?? "") }
+    let cwd = string(selected, "cwd")
+    let helper = ipad_helper(opts) && device_id == "mac-designed-for-ipad"
+    if string(selected, "error").is_empty() {
+        let name = string(d, "name")
+        for reason in incompatibilities(selected, d, project_platforms(root, cwd), helper) {
+            if issues.len() < 4 { issues.push("$name: $reason") }
+        }
+    }
+    if !issues.is_empty() {
+        let reason = std.text.join(issues, " ")
+        return problem("Cannot launch this configuration on the selected target. $reason")
+    }
+    let sdk = sdk_for(opts)
+    if !string(sdk, "error").is_empty() { return sdk }
+    let cfg = put(selected, "workspace", .Str(root))
+    let args = flutter_argv(cfg, device_id, helper, field(sdk, "flutter_prefix"))
+    let mode = effective_mode(cfg)
+    let options = app_options(cfg)
+    let hot = hot_reason(cfg, helper, mode, options)
+    let interactive = !helper && !test_entry(cfg) && !options.contains("--machine") && !options.contains("--machine=true") && !options.contains("--no-resident") && !options.contains("--resident=false")
+    let summary = device_item(device_id, string(d, "name"), string(d, "platform"), flag(d, "discovered"), field(d, "supported_modes").len() == 1)
+    let o = std.json.object()
+    o.push("executable", if helper { .Str("/bin/bash") } else { field(sdk, "flutter") })
+    o.push("args", args)
+    o.push("env", field(cfg, "env"))
+    o.push("cwd", .Str(cwd))
+    o.push("program", field(cfg, "program"))
+    o.push("workspace", field(cfg, "workspace"))
+    o.push("configuration", field(cfg, "name"))
+    o.push("device", summary)
+    o.push("mode", .Str(mode.clone()))
+    o.push("interactive", .Bool(interactive))
+    o.push("hot", .Bool(hot.is_empty()))
+    o.push("hot_reason", .Str(hot))
+    o.push("animation", .Bool(!helper && !test_entry(cfg) && mode != "release"))
+    o.push("task", .Str(string(cfg, "preLaunchTask")))
+    o.push("flavor", .Str(launch_flavor(options)))
+    o.push("needs_device", .Bool(needs_device(cfg)))
+    o.push("test", .Bool(test_entry(cfg)))
+    o.finish()
+}

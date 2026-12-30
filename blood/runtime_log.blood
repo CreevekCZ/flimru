@@ -1,0 +1,236 @@
+namespace flimru
+
+// The cursor is an absolute byte offset in committed UTF-8. Progress updates
+// replace the pending line and never change offsets already handed to clients.
+priv const LOG_LIMIT: u64 = 1048576
+
+@derive(Copy)
+priv enum Escape { Plain, Esc, Csi, StringControl, StringEsc, Charset }
+
+pub struct Transcript {
+    pub text: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv line: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub offset: u64 = 0,
+    priv dropped: u64 = 0,
+    priv rewind: bool = false,
+    priv escape: Escape = .Plain,
+    priv parameter: u64 = 0,
+    priv intermediate: bool = false,
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub watch_vm: bool = false,
+    pub service: str = "",
+    pub restart_notice: str = "",
+}
+
+priv fn continuation(byte: u8) -> bool { (byte & 192) == 128 }
+
+priv fn retain_tail(mut b: std.bytes.Bytes) -> u64 {
+    if b.len() <= LOG_LIMIT { return 0 }
+    let cut = b.len() - LOG_LIMIT
+    while cut < b.len() && continuation(b.byte(cut)) { cut += 1 }
+    let tail = std.bytes.Bytes.new()
+    tail.push_bytes(b.view_range(cut, b.len()))
+    b = move tail
+    cut
+}
+
+pub fn Transcript.reset_line(mut t: Transcript) {
+    t.line.clear()
+    t.rewind = false
+    t.dropped = 0
+}
+
+pub fn Transcript.commit(mut t: Transcript, newline: bool) {
+    if t.dropped > 0 {
+        t.offset += t.text.len() + t.dropped
+        t.text.clear()
+    }
+    t.text.push_bytes(t.line.view_of())
+    if newline { t.text.push_byte(10) }
+    t.reset_line()
+}
+
+// Inspect completed lines before CLI transcript normalization discards a
+// progress update. A reported address can span chunks or end with CR alone.
+priv fn Transcript.observe_vm(mut t: Transcript) {
+    if !t.watch_vm || t.rewind || t.line.len() < 20 || t.line.len() > 16384 { return }
+    let text = t.line.to_str() ?? return
+    if text.contains("Performing hot restart") { t.restart_notice = "restarting" }
+    else if text.contains("Restarted application in ") { t.restart_notice = "restarted" }
+    if text.contains("Service") || text.contains("service") {
+        let endpoint = reported_service(text)
+        if !endpoint.is_empty() { t.service = endpoint }
+    }
+}
+
+pub fn Transcript.consume(mut t: Transcript, b: u8) {
+    match t.escape {
+        .Plain => {
+            if b == 27 { t.escape = .Esc }
+            else if b == 13 {
+                t.observe_vm()
+                t.rewind = true
+            } else if b == 10 {
+                t.observe_vm()
+                t.commit(true)
+            }
+            else if b == 8 && !t.rewind && t.line.len() != 0 {
+                let p = t.line.len() - 1
+                while p > 0 && continuation(t.line.byte(p)) { p -= 1 }
+                t.line.truncate(p)
+            } else if b == 9 || (b >= 32 && b != 127) {
+                if t.rewind { t.reset_line() }
+                t.line.push_byte(b)
+            }
+        },
+        .Esc => {
+            if b == 91 {
+                t.escape = .Csi
+                t.parameter = 0
+                t.intermediate = false
+            } else if b == 93 || b == 80 || b == 95 || b == 94 || b == 88 {
+                t.escape = .StringControl
+            } else if b >= 32 && b < 48 {
+                t.escape = .Charset
+            } else { t.escape = .Plain }
+        },
+        .Charset => { t.escape = .Plain },
+        .StringControl => {
+            if b == 7 { t.escape = .Plain }
+            else if b == 27 { t.escape = .StringEsc }
+        },
+        .StringEsc => { t.escape = if b == 92 { .Plain } else { .StringControl } },
+        .Csi => {
+            if b >= 64 && b < 127 {
+                if !t.intermediate {
+                    if b == 71 && t.parameter <= 1 { t.rewind = true }
+                    if b == 75 && (t.parameter == 2 || (t.parameter == 0 && t.rewind)) {
+                        t.reset_line()
+                    }
+                }
+                t.escape = .Plain
+            } else if b >= 48 && b <= 57 && t.parameter < 1000 {
+                t.parameter = t.parameter * 10 + b.to_u64() - 48
+            } else { t.intermediate = true }
+        },
+    }
+}
+
+// Decode only escaped SGR sequences produced by some device transports. Keep
+// at most one incomplete escape between chunks. Forward all other text as-is.
+pub fn Transcript.feed(mut t: Transcript, data: [u8], end: bool) -> std.bytes.Bytes {
+    t.pending.push_bytes(data)
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = t.pending.len()
+    while i < n {
+        if t.pending.byte(i) == 92 {
+            let j = i + 1
+            if j < n && t.pending.byte(j) == 92 { j += 1 }
+            let prefix = "^[["
+            let k: u64 = 0
+            while j < n && k < 3 && t.pending.byte(j) == prefix.byte(k) { k += 1
+                j += 1 }
+            if k < 3 && j == n && !end { break }
+            if k == 3 {
+                let start = j
+                while j < n && j - i < 64 {
+                    let b = t.pending.byte(j)
+                    if !(b >= 48 && b <= 57) && b != 59 { break }
+                    j += 1
+                }
+                if j == n && j - i < 64 && !end { break }
+                if j < n && t.pending.byte(j) == 109 {
+                    bytes.push_str("\x1b[")
+                    bytes.push_bytes(t.pending.view_range(start, j + 1))
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        bytes.push_byte(t.pending.byte(i))
+        i += 1
+    }
+    let rest = std.bytes.Bytes.new()
+    if i < n { rest.push_bytes(t.pending.view_range(i, n)) }
+    t.pending = move rest
+    for b in bytes.view_of() { t.consume(b) }
+    t.dropped += retain_tail(mut t.line)
+    if end { t.commit(t.rewind && !t.line.is_empty()) }
+    t.offset += retain_tail(mut t.text)
+    move bytes
+}
+
+pub fn Transcript.page(t: Transcript, req: std.json.Value) -> std.json.Value {
+    let limit = std.num.clamp(field(req, "limit").as_u64() ?? 8192, 4, 65536)
+    let last = t.offset + t.text.len()
+    let end = std.num.clamp(field(req, "until").as_u64() ?? last, t.offset, last)
+    let cursor = field(req, "cursor").as_u64()
+    let requested = cursor ?? end.saturating_sub(limit)
+    let start = std.num.clamp(requested, t.offset, end) - t.offset
+    while start < end - t.offset && continuation(t.text.byte(start)) { start += 1 }
+    let stop = std.num.min(start + limit, end - t.offset)
+    while stop > start && stop < t.text.len() && continuation(t.text.byte(stop)) { stop -= 1 }
+    let o = std.json.object()
+    o.push("text", .Str(std.text.from_utf8_lossy(t.text.view_range(start, stop))))
+    o.push("cursor", .from_u64(t.offset + stop))
+    o.push("end_cursor", .from_u64(end))
+    o.push("truncated", .Bool(requested < t.offset || (cursor.is_none() && start > 0)))
+    o.finish()
+}
+
+pub fn Transcript.tail(t: Transcript, cap: u64) -> str {
+    let start = t.text.len().saturating_sub(cap)
+    while start < t.text.len() && continuation(t.text.byte(start)) { start += 1 }
+    std.text.from_utf8_lossy(t.text.view_range(start, t.text.len()))
+}
+
+priv fn summary_line(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for c in s.chars() {
+        let cp: u32 = c
+        if cp < 32 || (cp >= 127 && cp <= 159) { continue }
+        if count == 300 {
+            buf.push_str("…")
+            break
+        }
+        let _ = buf.push_scalar(cp)
+        count += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+pub fn failure_summary(text: str, outcome: str) -> str {
+    let lines: Vec<str> = []
+    let rank: u64 = 0
+    let best = ""
+    for line in text.lines() {
+        let clean = line.trim()
+        if clean.is_empty() { continue }
+        let lower = std.text.ascii_lower_str(clean)
+        let ignore = lower.contains("failed with exit code")
+        for marker in ["build failed", "failure: build failed", "exception: build process failed", "error launching application on ", "error: compilation failed", "target kernel_snapshot", "running gradle task ", "running xcode build", "* try:", "> run with ", "> get more help"] {
+            if lower.starts_with(marker) { ignore = true }
+        }
+        let p: u64 = if lower.starts_with("error: prelaunchtask ") || lower.starts_with("error: could not start prelaunchtask ") { 4 }
+            else if ignore { 0 }
+            else if lower.contains(": error:") || lower.starts_with("error:") || lower.starts_with("fatal error:") { 3 }
+            else if lower.starts_with("unhandled exception") || lower.starts_with("exception:") || lower.starts_with("fatal:") || lower.starts_with("[error]") { 2 }
+            else if lower.starts_with("failed to ") || lower.starts_with("could not ") { 1 }
+            else { 0 }
+        if p > 0 && p >= rank {
+            rank = p
+            best = summary_line(clean)
+        }
+        if !ignore {
+            if lines.len() == 3 {
+                lines.swap(0, 1)
+                lines.swap(1, 2)
+                let _ = lines.pop() ?? ""
+            }
+            lines.push(summary_line(clean))
+        }
+    }
+    if rank > 0 { best } else if lines.is_empty() { summary_line(outcome) } else { std.text.join(lines, "\n") }
+}

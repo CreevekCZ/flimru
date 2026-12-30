@@ -1,0 +1,548 @@
+namespace flimru
+
+// Coordinates are terminal cells. The renderer and mouse handler share the same button bounds.
+priv const INK: u32 = 0xfff0ec
+priv const BG: u32 = 0x170f14
+priv const PANEL: u32 = 0x2b161f
+priv const HEADER: u32 = 0x531b2b
+priv const ACCENT: u32 = 0xff988c
+priv const MUTED: u32 = 0xdcbfc4
+priv const GREEN: u32 = 0x80d69f
+priv const AMBER: u32 = 0xffcd70
+priv const SELECTED: u32 = 0x6a2234
+priv const BORDER: u32 = 0x784050
+priv const FOCUS: u32 = 0xce5867
+
+pub struct ViewButton {
+    x: u64,
+    width: u64,
+    index: u64,
+    label: str,
+    action: str,
+}
+
+pub fn view_width(text: str) -> u64 { ui.tokens.str_width_with(text,.Unicode) }
+priv fn paint_text(mut g: terminal.Grid,x: u64,y: u64,w: u64,text: str,fg: u32,bg: u32) {
+    if x >= g.cols || y >= g.rows || w == 0 { return }
+    let style = terminal.style_fg_bg(terminal.hex_color(fg),terminal.hex_color(bg))
+    let _ = terminal.put_str_clipped(mut g,x,y,std.num.min(w,g.cols-x),text,style)
+}
+
+priv fn fill(mut g: terminal.Grid,x: u64,y: u64,w: u64,h: u64,bg: u32) {
+    let area = ui.tokens.Area.new(x.to_u16(),y.to_u16(),w.to_u16(),h.to_u16())
+    terminal.clear_rect(mut g,area,terminal.style_fg_bg(terminal.hex_color(INK),terminal.hex_color(bg)))
+}
+
+priv fn panel(mut g: terminal.Grid,x: u64,y: u64,w: u64,h: u64,title: str,bg: u32) {
+    fill(mut g,x,y,w,h,bg)
+    let area = ui.tokens.Area.new(x.to_u16(),y.to_u16(),w.to_u16(),h.to_u16())
+    let edge = if title == "Details" { BORDER } else { FOCUS }
+    terminal.draw_box(mut g,area,.Single,terminal.style_fg_bg(terminal.hex_color(edge),terminal.hex_color(bg)))
+    paint_text(mut g,x+1,y,w.saturating_sub(2)," $title ",ACCENT,bg)
+}
+
+pub fn Viewer.buttons(s: Viewer) -> Vec<ViewButton> {
+    let commands = s.commands(false)
+    let split = commands.len()-3
+    let buttons: Vec<ViewButton> = []
+    let end = s.width
+    for j in 0..3 {
+        let i = commands.len()-1-j
+        let label = commands[i].label.clone()
+        let w = view_width(label)+2
+        end = end.saturating_sub(w)
+        buttons.push(ViewButton { x: end, width:w, index:i, label, action: commands[i].action.clone() })
+    }
+    let start: u64 = 0
+    if s.toolbar && s.focus < split {
+        let space: u64 = 0
+        for i in 0..=s.focus {
+            space += view_width(commands[i].label)+2
+            while space > end.saturating_sub(2) && start < s.focus {
+                space -= view_width(commands[start].label)+2
+                start += 1
+            }
+        }
+    }
+    let x: u64 = 1
+    for i in start..split {
+        let label = commands[i].label.clone()
+        let w = std.num.min(view_width(label)+2,end.saturating_sub(x+1))
+        if w < 4 { break }
+        buttons.push(ViewButton { x, width:w, index:i, label, action:commands[i].action.clone() })
+        x += w
+    }
+    buttons
+}
+
+pub fn Viewer.tab_width(s: Viewer) -> u64 { s.width / std.num.max(1,s.sessions.len()) }
+
+priv fn Viewer.header(s: Viewer, mut g: terminal.Grid) {
+    let project = std.path.file_name(string(s.catalog,"workspace")) ?? string(s.opts,"project")
+    let suffix = if !s.error.is_empty() { " · Config error" }
+        else if string(field(s.catalog,"launch_file"),"status") == "missing" { " · No launch.json" } else { "" }
+    let badge = if s.multi && s.page == "Devices" { "Multi ${s.chosen.len()}/8" }
+        else if s.sessions.is_empty() { "${field(s.catalog,"devices").len()} devices" }
+        else { "${s.count()} session(s) running" }
+    let left = s.width.saturating_sub(view_width(badge)+1)
+    fill(mut g,0,0,s.width,1,HEADER)
+    paint_text(mut g,1,0,left.saturating_sub(1),"Flimru$suffix / $project",ACCENT,HEADER)
+    paint_text(mut g,left,0,s.width,badge,INK,HEADER)
+    fill(mut g,0,1,s.width,1,PANEL)
+    for b in s.buttons() {
+        let focused = s.toolbar && s.focus == b.index
+        let color = if b.action == "quit" { AMBER } else if focused || b.index == 0 { ACCENT } else { INK }
+        let prefix = if focused { "›" } else { " " }
+        paint_text(mut g,b.x,1,b.width,"$prefix${b.label} ",color,if focused { SELECTED } else { PANEL })
+    }
+    let first_link = s.commands(false).len()
+    if s.sessions.is_empty() {
+        paint_text(mut g,1,2,s.width,"Devices   › Configuration   › Console",MUTED,BG)
+        if s.toolbar && s.focus == first_link {
+            if s.page == "Devices" { paint_text(mut g,11,2,15,"› Configuration",INK,SELECTED) }
+            else { paint_text(mut g,0,2,8,"›Devices",INK,SELECTED) }
+        }
+    } else {
+        let w = s.tab_width()
+        for i in 0..s.sessions.len() {
+            let run = s.sessions[i]
+            let active = string(run,"id") == s.id
+            let focused = s.toolbar && s.focus == first_link+i
+            let bg = if focused { HEADER } else if active { SELECTED } else { BG }
+            let closed = string(run,"state") == "ended"
+            let x = i*w
+            fill(mut g,x,2,w,1,bg)
+            if focused { paint_text(mut g,x,2,1,"›",ACCENT,bg) }
+            paint_text(mut g,x+1,2,w.saturating_sub(if closed { 2u64 } else { 1u64 }),s.tab_label(i),if active { INK } else { MUTED },bg)
+            if closed { paint_text(mut g,x+w-1,2,1,"×",AMBER,bg) }
+        }
+    }
+}
+
+priv fn Viewer.row_labels(s: Viewer, row: std.json.Value) -> (str,str) {
+    let id = string(row,"id")
+    let name = string(row,"name")
+    if s.page == "Devices" {
+        let star = if s.favorite(id) { "★" } else { "☆" }
+        let check = if !s.multi { "" } else if s.chosen.contains(id) { "[x] " } else { "[ ] " }
+        let platform = string(row,"platform")
+        let detail = "$platform · available"
+        if field(row,"platform_compatible").as_bool() == .Some(false) {
+            let label = field(row,"platform_label").as_str() ?? platform
+            detail = "$label · incompatible"
+        } else {
+            if !flag(row,"discovered") {
+                detail = if s.favorite(id) { "$platform · saved · try now" } else { "$platform · configured · try now" }
+            }
+            for run in s.sessions {
+                if string(run,"state") == "ended" || string(field(run,"device"),"id") != id { continue }
+                if string(run,"workspace") == string(s.catalog,"workspace") { continue }
+                let tree = field(run,"worktree_label").as_str() ?? "another worktree"
+                detail = "$platform · in use by $tree"
+                break
+            }
+        }
+        return ("$star $check$name", detail)
+    }
+    if s.is_tree() { return (name,string(row,"root")) }
+    let reason = s.reason(row)
+    if reason.is_empty() {
+        return (name,if s.chosen.is_empty() { "select a target · i explains" } else { "ready" })
+    }
+    let category = if field(row,"valid").as_bool() == .Some(false) { "configuration" }
+        else if reason.contains("cwd") || reason.contains("Working directory") { "cwd" }
+        else if reason.contains("preLaunchTask") { "preLaunchTask" }
+        else if reason.contains("Invalid Flutter arguments") { "arguments" }
+        else if reason.contains("Device-less tests") { "multi-target" }
+        else if reason.contains("Incompatible device") { "platform" }
+        else if reason.contains("deviceId") { "deviceId" }
+        else if reason.contains("needs a device") { "device" }
+        else if reason.contains("mode") { "mode" }
+        else if reason.contains("iPad runner") { "adapter" } else { "configuration" }
+    ("⊘ $name","blocked · $category · i explains")
+}
+
+priv fn Viewer.empty_picker(s: Viewer) -> str {
+    if s.is_tree() { return "No matching worktrees.\n/ edits the filter. Esc goes back." }
+    if s.page == "Devices" {
+        if !s.filter.is_empty() { return "No matching devices.\nEsc clears the filter." }
+        if !s.incompatible && number(s.catalog,"incompatible_device_count") > 0 {
+            return "No compatible devices.\nu · show incompatible devices\nr · refresh"
+        }
+        let err = string(s.catalog,"discovery_error")
+        return "No devices yet.\nConnect a device or start an emulator.\nd · configuration diagnostics\nr · refresh\n$err"
+    }
+    if string(s.catalog,"configuration_source") == "custom_only" {
+        return "No lib/main.dart.\no · custom run with another entry\nOr add .vscode/launch.json."
+    }
+    if field(s.catalog,"configurations").len() == 0 {
+        let custom = if s.chosen.is_empty() { "Esc · choose a device for a custom run" } else { "o · custom run" }
+        return "Empty configurations array.\n$custom\nr · reload after adding a configuration"
+    }
+    if !s.filter.is_empty() { return "No text-filter matches.\nEsc clears the filter.\nu · show unavailable" }
+    "No runnable configurations.\nu · show unavailable\ni · configuration diagnostics"
+}
+
+priv fn Viewer.picker_details(s: Viewer) -> str {
+    let row = s.row()
+    if s.page == "Configuration" || s.page == "Diagnostics" { return s.configuration_details() }
+    if s.is_tree() {
+        let (label,sub) = s.row_labels(row)
+        return "$label\n$sub\n\n${string(row,"unavailable")}"
+    }
+    let detail = "Discovery runs in the background.\nYou can select saved favorites immediately."
+    if !row.is_null() {
+        let id = string(row,"id")
+        let name = string(row,"name")
+        let platform = string(row,"platform")
+        let incompatible = field(row,"platform_compatible").as_bool() == .Some(false)
+        let info = if incompatible { string(row,"platform_reason") }
+            else if flag(row,"discovered") { "Seen in the last successful discovery." }
+            else { "This target is cached. You can launch it while discovery is still running." }
+        let fav = if s.favorite(id) { "★ Favorite. Click the star or press f to remove." } else { "Click ☆ or press f to save as a favorite." }
+        let action = if incompatible { "u → hide incompatible devices" } else { "Enter → choose configuration" }
+        detail = "$name\n\nID  $id\nPlatform  $platform\n\n$info\n\n$fav\n\n$action"
+    }
+    let n = field(s.catalog,"warnings").len()
+    if n > 0 { detail.push("\n\n$n catalog warning(s). Select a configuration to inspect its warnings. Use --check for full output.") }
+    detail
+}
+
+priv fn Viewer.picker(s: Viewer, mut g: terminal.Grid) {
+    let w = s.picker_width()
+    let h = s.height-7
+    let title = match s.page {
+        "Devices" => "Devices (${s.rows.len()})",
+        "Configuration" => "Configs · ${s.ready} ready / ${s.blocked} blocked",
+        _ => s.page.clone()
+    }
+    panel(mut g,0,3,w,h,title,BG)
+    if s.rows.is_empty() {
+        let lines = view_wrap(s.empty_picker(),w-4)
+        for j in 0..std.num.min(lines.len(),s.body()) {
+            paint_text(mut g,2,4+j,w-4,lines[j],if j == 0 { AMBER } else { MUTED },BG)
+        }
+    }
+    let first = s.first()
+    for i in first..std.num.min(first+s.visible(),s.rows.len()) {
+        let y = 4+(i-first)*2
+        let active = i == s.selected && !s.config_required
+        let bg = if active { SELECTED } else { BG }
+        let (label,line) = s.row_labels(s.rows[i])
+        fill(mut g,1,y,w-2,2,bg)
+        if active { paint_text(mut g,1,y,2,"›",ACCENT,bg) }
+        paint_text(mut g,4,y,w-5,label,INK,bg)
+        paint_text(mut g,4,y+1,w-5,line,if line == "ready" { GREEN } else { MUTED },bg)
+    }
+    if s.rows.len()>s.visible() {
+        let y = 4+s.selected*(s.body()-1)/std.num.max(1,s.rows.len()-1)
+        paint_text(mut g,w-2,y,1,"█",ACCENT,BG)
+    }
+    if w < s.width {
+        panel(mut g,w,3,s.width-w,h,"Details",BG)
+        let detail = s.picker_details()
+        let lines = view_wrap(detail,s.width-w-4)
+        for j in 0..std.num.min(lines.len(),s.body()) {
+            paint_text(mut g,w+2,4+j,s.width-w-4,lines[j],if j == 0 { INK } else { MUTED },BG)
+        }
+    }
+}
+
+priv fn view_wrap(value: str, width: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    for line in value.lines() {
+        if line.is_empty() { rows.push("") }
+        let start: u64 = 0
+        while start < line.len() {
+            let br = ui.tokens.wrap_break(line,start,line.len(),width)
+            if br.next <= start { break }
+            rows.push(line[start..br.end].clone())
+            start = br.next
+        }
+    }
+    rows
+}
+
+pub fn Viewer.dialog_lines(s: Viewer) -> Vec<str> {
+    if s.message == "Latest operation outcome" && s.detail.starts_with("Saved console log to ") {
+        // Keep the filename and byte count readable when the absolute directory wraps.
+        if (try s.detail.rfind("/")) is .Ok(i) {
+            return view_wrap("${s.detail[0..i+1]}\n${s.detail[i+1..s.detail.len()]}",s.width.saturating_sub(8))
+        }
+    }
+    view_wrap(s.detail,s.width.saturating_sub(8))
+}
+
+priv fn severity_ink(level: u64) -> u32 {
+    match level { 1 => 0xff808e, 2 => AMBER, 3 => 0x60d2e1, 4 => MUTED, 5 => 0xcda4eb, 6 => GREEN, _ => INK }
+}
+
+priv fn Viewer.console(s: Viewer, mut g: terminal.Grid) {
+    let name = string(field(s.session,"device"),"name")
+    let config = string(s.session,"configuration")
+    let tree = string(s.session,"worktree_label")
+    let title = if s.review { "Snapshot · $name · $config" }
+        else if s.page == "Last console" { "Last console · $config · $name" }
+        else if tree.is_empty() { "$config · $name" } else { "$tree · $config · $name" }
+    panel(mut g,0,3,s.width,s.height-7,title,BG)
+    if s.review {
+        for y in 0..s.body() {
+            let row = s.scroll+y
+            let source = s.filtered.get(row) ?? break
+            if source >= s.snapshot.len() { break }
+            let line = s.snapshot[source]
+            let start: u64 = 0
+            let skipped: u64 = 0
+            while s.review && skipped < s.left && start < line.len() {
+                let end = start+std.text.scalar_len(line.byte(start))
+                skipped += view_width(line[start..end])
+                start = end
+            }
+            paint_text(mut g,1,4+y,s.columns(),line[start..line.len()],severity_ink(view_severity(line)),BG)
+            if s.review && !s.query.is_empty() {
+                let from: u64 = 0
+                let to = s.matches.len()
+                while from < to {
+                    let mid = (from+to)/2
+                    if s.matches[mid].0 < row { from = mid+1 } else { to = mid }
+                }
+                for i in from..s.matches.len() {
+                    let (r,hit,end) = s.matches[i]
+                    if r != row { break }
+                    if hit < start { continue }
+                    let x = view_width(line[start..hit])
+                    if x >= s.columns() { break }
+                    paint_text(mut g,1+x,4+y,s.columns()-x,line[hit..end],BG,if s.found == i { AMBER } else { ACCENT })
+                }
+            }
+        }
+        return
+    }
+    let top = s.terminal.scrollback_len().saturating_sub(s.terminal.viewport_offset())
+    for y in 0..s.body() {
+        let line = s.terminal.row_text(y)
+        let fallback = severity_ink(view_severity(line))
+        for x in 0..s.columns() {
+            let cell = s.terminal.cell(y,x)
+            if cell.width() is .WideTail { continue }
+            let style = s.terminal.style_at(y,x)
+            let fg = if style.fg.raw()==0 && style.bg.raw()==0 { terminal.hex_color(fallback) } else { terminal.unpack_color(style.fg.raw()) }
+            let bg = if style.bg.raw()==0 { terminal.hex_color(BG) } else { terminal.unpack_color(style.bg.raw()) }
+            let attr = terminal.Attr { bits: style.attrs }
+            if !(style.underline is .None) { attr = terminal.attr_with(attr,terminal.ATTR_UNDERLINE) }
+            if s.terminal.selection() is .Some(sel) {
+                let (lo,hi) = sel.ordered()
+                if (y+top > lo.abs_row || (y+top == lo.abs_row && x >= lo.col)) &&
+                    (y+top < hi.abs_row || (y+top == hi.abs_row && x <= hi.col)) {
+                    // Retain the high-contrast console copy highlight, distinct from a selected action.
+                    bg = terminal.hex_color(0x60d2e1)
+                    fg = terminal.hex_color(BG)
+                }
+            }
+            // VT stores single scalars inline. Only combined clusters use the grapheme pool.
+            let glyph = if cell.codepoint() > 0 { view_scalar(cell.codepoint()) } else { s.terminal.grapheme_at(y,x) }
+            terminal.put_grapheme(mut g,1+x,4+y,if glyph.is_empty() { " " } else { glyph },terminal.style_full(fg,bg,attr))
+        }
+    }
+    let sb = s.terminal.scrollback_len()
+    if sb > 0 { paint_text(mut g,s.width-2,4+top*(s.body()-1)/sb,1,"█",ACCENT,BG) }
+}
+
+priv fn Viewer.footer(s: Viewer, mut g: terminal.Grid) {
+    let y = s.height-4
+    let hint = ""
+    let extra = ""
+    if s.review {
+        let n = s.matches.len()
+        let current = if n == 0 { 0u64 } else { s.found+1 }
+        let count = if n == 0 && !s.query.is_empty() { "No matches" } else if s.capped { "$current/$n+" } else { "$current/$n" }
+        let col = s.left+1
+        paint_text(mut g,1,y,s.width-2,"Search: ${s.query}   ${s.severity_name()} · $count",ACCENT,PANEL)
+        hint = if s.editing { "Enter read · Esc back" } else { "n/N matches · / edit · f severity · r refresh · i source" }
+        extra = "${s.filtered.len()} rows · col $col · Esc resume · Ctrl+p Actions"
+    } else if s.is_console() {
+        let speed = string(s.session,"animation_state")
+        let outcome = string(s.session,"outcome")
+        let summary = string(s.session,"error_summary")
+        let scroll = s.terminal.viewport_offset()
+        let state = if !summary.is_empty() { "Failed: $summary" }
+            else if !s.live() { "ended ($outcome)" }
+            else if scroll > 0 { "scrollback · $scroll rows · End follows output" } else { speed }
+        paint_text(mut g,1,y,s.width-2,state,if summary.is_empty() { ACCENT } else { AMBER },BG)
+        hint = if s.terminal.selection().is_some() { "Shift+arrows select · Enter copy · Esc cancel" }
+            else if s.live() { "r reload · R restart · Esc stop" } else { "Esc back · Ctrl+w close" }
+        extra = if s.toolbar { "←→ actions · Enter · Esc back" } else { "Ctrl+s search · Ctrl+g actions · Ctrl+t detach" }
+    } else {
+        if s.filtering || s.filter_active || !s.filter.is_empty() {
+            paint_text(mut g,1,y,s.width.saturating_sub(18),"/ ${s.filter}",ACCENT,PANEL)
+            let actions = if s.filtering { "[Apply] [Clear]" } else { "[Edit]  [Clear]" }
+            paint_text(mut g,s.width-16,y,16,actions,ACCENT,PANEL)
+        } else { paint_text(mut g,s.width-11,y,11,"[Filter /]",ACCENT,PANEL) }
+        hint = if s.page == "Devices" { "Enter next · f favorite · r refresh" }
+            else if s.is_tree() { if s.page == "Run in worktree" { "[Run] · i details · Esc back" } else { "[Use worktree] · Esc back" } }
+            else { "Enter run · Esc back · o custom" }
+        extra = if s.is_tree() && !s.filtering { "↑↓ choose · r refresh · / filter" }
+            else if !s.filter.is_empty() || s.filter_active { "Esc clears filter" }
+            else if s.page == "Devices" && s.incompatible { "u · hide incompatible devices" }
+            else if s.page == "Devices" && number(s.catalog,"incompatible_device_count") > 0 { "u · show incompatible devices" }
+            else if s.page == "Devices" { "m multi · / filter · Ctrl+g actions" }
+            else { "u unavailable · i details · / filter · r reload" }
+    }
+    let status = if !s.error.is_empty() { "Reload failed: ${s.error} · last good catalog" } else { s.status.clone() }
+    paint_text(mut g,1,y+1,s.width-2,status,AMBER,BG)
+    paint_text(mut g,1,y+2,s.width-2,hint,INK,BG)
+    paint_text(mut g,1,y+3,s.width-2,extra,MUTED,BG)
+}
+
+pub fn Viewer.dialog_y(s: Viewer) -> u64 { s.height.saturating_sub(9)/2 }
+pub fn Viewer.dialog_x(s: Viewer) -> u64 { std.num.max(1,s.width.saturating_sub(76)/2) }
+
+priv fn custom_value(mut g: terminal.Grid, x: u64, y: u64, w: u64, text: str, cursor: u64, active: bool) {
+    let pos = text.floor_char_boundary(std.num.min(cursor,text.len()))
+    let start = pos
+    let width: u64 = 0
+    while start > 0 {
+        let prev = text.floor_char_boundary(start-1)
+        let cells = view_width(text[prev..start])
+        if width + cells >= w { break }
+        width += cells
+        start = prev
+    }
+    paint_text(mut g,x,y,w,text[start..text.len()],INK,if active { SELECTED } else { PANEL })
+    if active {
+        let glyph = if pos == text.len() { " " } else { text[pos..pos+std.text.scalar_len(text.byte(pos))].clone() }
+        paint_text(mut g,x+width,y,w-width,glyph,BG,ACCENT)
+    }
+}
+
+priv fn Viewer.dialog(s: Viewer, mut g: terminal.Grid) {
+    if s.modal == "actions" || s.modal == "details" {
+        let title = if s.modal == "actions" { "Actions · ${s.page}" } else { s.message.clone() }
+        panel(mut g,1,1,s.width-2,s.height-2,title,PANEL)
+        if s.modal == "actions" {
+            let menu = s.commands(true)
+            let first = s.menu_first()
+            for i in first..std.num.min(first+s.menu_height(),menu.len()) {
+                let active = i == s.menu
+                let prefix = if active { "› " } else { "  " }
+                let bg = if active { SELECTED } else { PANEL }
+                fill(mut g,2,2+i-first,s.width-4,1,bg)
+                paint_text(mut g,2,2+i-first,s.width-4,"$prefix${menu[i].label}",if active { ACCENT } else { INK },bg)
+            }
+        } else {
+            let rows = s.dialog_lines()
+            for i in s.dialog_top..std.num.min(s.dialog_top+s.menu_height(),rows.len()) {
+                paint_text(mut g,3,2+i-s.dialog_top,s.width-6,rows[i],INK,PANEL)
+            }
+        }
+        let hint = if s.modal == "details" && s.message == "Help · Flimru" { "Any key / click closes help" }
+            else { "↑↓ / wheel · Enter · Esc" }
+        paint_text(mut g,2,s.height-3,s.width-4,hint,MUTED,PANEL)
+        return
+    }
+    let x = s.dialog_x()
+    let y = s.dialog_y()
+    let w = s.width-2*x
+    let title = if s.modal == "quit" { "Quit Flimru?" }
+        else if s.modal == "custom" { "Custom run · one time" } else { "Export retained console log" }
+    panel(mut g,x,y,w,9,title,PANEL)
+    if s.modal == "quit" {
+        let n = s.count()
+        paint_text(mut g,x+2,y+2,w-4,if n > 0 { "All active Flutter sessions will stop." } else { "Close the launcher?" },INK,PANEL)
+        paint_text(mut g,x+2,y+3,w-4,"$n active Flutter session(s)",MUTED,PANEL)
+        paint_text(mut g,x+2,y+5,w-4,"[ Quit ]    [ Cancel ]",AMBER,PANEL)
+        paint_text(mut g,x+2,y+7,w-4,"Enter/Y Quit  Esc/N Cancel",INK,PANEL)
+    } else if s.modal == "custom" {
+        let names: Vec<str> = []
+        let unsupported = false
+        for device in array(field(s.catalog,"devices")) {
+            if !s.chosen.contains(string(device,"id")) { continue }
+            names.push(string(device,"name"))
+            if s.mode != 0 && field(device,"supported_modes").len() == 1 { unsupported = true }
+        }
+        paint_text(mut g,x+2,y+1,w-4,std.text.join(names,", "),MUTED,PANEL)
+        let labels = ["Entry","Mode","Flavor"]
+        for i in 0..3 {
+            let active = s.custom_field == i
+            let bg = if active { SELECTED } else { PANEL }
+            fill(mut g,x+2,y+2+i,w-4,1,bg)
+            paint_text(mut g,x+2,y+2+i,8,labels[i],INK,bg)
+            if i == 1 { paint_text(mut g,x+10,y+3,w-12,"‹ ${s.mode_name()} ›",INK,bg) }
+            else {
+                let cursor = if active { s.insert_at } else if i == 0 { s.entry_cursor } else { s.flavor_cursor }
+                custom_value(mut g,x+10,y+2+i,w-12,if i == 0 { s.entry } else { s.flavor },cursor,active)
+            }
+        }
+        let warning = if s.entry_rejected { "Entry rejected. Use one line of up to 4096 bytes." }
+            else if s.flavor_rejected { "Flavor rejected. Use one line of up to 4096 bytes." }
+            else if unsupported { "This target only supports debug mode. Change the mode or device." }
+            else { s.detail.clone() }
+        paint_text(mut g,x+2,y+5,w-4,warning,AMBER,PANEL)
+        paint_text(mut g,x+2,y+6,w-4,if s.custom_field == 1 { "Tab next · ← → change mode" } else { "Tab next · Ctrl+u clear" },MUTED,PANEL)
+        paint_text(mut g,x+2,y+7,w-4,"[Enter run]  [Esc cancel]",ACCENT,PANEL)
+    } else {
+        paint_text(mut g,x+2,y+1,w-4,"Destination (no overwrite)",MUTED,PANEL)
+        if s.export_focus == 0 { fill(mut g,x+2,y+2,w-4,1,SELECTED) }
+        custom_value(mut g,x+2,y+2,w-4,s.path,s.insert_at,s.export_focus==0)
+        let state = if !s.detail.is_empty() { s.detail.clone() } else if s.path.is_empty() { "Enter a destination." } else { "Ready" }
+        paint_text(mut g,x+2,y+3,w-4,state,if state == "Ready" { GREEN } else { AMBER },PANEL)
+        paint_text(mut g,x+2,y+4,w-4,"Logs may contain secrets.",MUTED,PANEL)
+        paint_text(mut g,x+2,y+5,10,"[ Export ]",ACCENT,if s.export_focus==1 { SELECTED } else { PANEL })
+        paint_text(mut g,x+14,y+5,10,"[ Cancel ]",INK,if s.export_focus==2 { SELECTED } else { PANEL })
+        let hint = if s.export_focus == 2 { "Enter Cancel; Esc Cancel" }
+            else if s.saving { "Saving · Esc Cancel" }
+            else if s.export_ready() { "Enter Export; Esc Cancel" } else { "Edit path · Esc Cancel" }
+        paint_text(mut g,x+2,y+7,w-4,hint,INK,PANEL)
+    }
+}
+
+// One saved run per row. Page movement, pointer selection and rendering
+// share the exact number of visible lines below the header.
+priv fn Viewer.history_panel(s: Viewer, mut g: terminal.Grid) {
+    let log = s.page == "Saved run"
+    let title = if log { "Saved run" } else { "Saved runs · newest first" }
+    panel(mut g,0,3,s.width,s.height-3,title,BG)
+    let n = s.history_rows()
+    let w = s.width-2
+    let hint = if !log { "↑/↓ choose · Enter open · Esc close" }
+        else if s.saved_truncated { "↑/↓ scroll · Esc back · Size limit reached" }
+        else { "↑/↓ scroll · Esc back" }
+    paint_text(mut g,1,s.height-2,w,hint,ACCENT,PANEL)
+    if log {
+        let count = std.num.min(n,s.saved_summary.len())
+        for i in 0..count { paint_text(mut g,1,4+i,w,s.saved_summary[i],AMBER,BG) }
+        for i in 0..n-count {
+            let line = s.saved_lines.get(s.scroll+i) ?? break
+            paint_text(mut g,1,4+count+i,w,line,INK,BG)
+        }
+        return
+    }
+    if s.rows.is_empty() || !s.saved_error.is_empty() {
+        let error = if s.saved_error.is_empty() { "No saved runs in this checkout." } else { s.saved_error }
+        paint_text(mut g,1,4,w,error,AMBER,BG)
+    }
+    let padding = if s.saved_error.is_empty() { 0u64 } else { 1u64 }
+    let first = s.history_first()
+    for i in first..std.num.min(s.rows.len(),first+n-padding) {
+        let row = s.rows[i]
+        let marker = if s.selected == i { "›" } else { " " }
+        let label = "$marker ${string(row,"configuration")} · ${string(row,"device")} · ${string(row,"outcome")}"
+        paint_text(mut g,1,4+padding+i-first,w,label,INK,if s.selected == i { SELECTED } else { BG })
+    }
+}
+
+pub fn Viewer.draw(s: Viewer, mut g: terminal.Grid) {
+    fill(mut g,0,0,s.width,s.height,BG)
+    if s.width < 34 || s.height < 12 {
+        paint_text(mut g,0,0,s.width,"Flimru · resize to 34×12",ACCENT,BG)
+        paint_text(mut g,0,1,s.width,if s.modal == "quit" { "Quit? Enter/Y · Esc/N" } else { "[Quit]" },AMBER,BG)
+        return
+    }
+    s.header(mut g)
+    if s.is_history() { s.history_panel(mut g) }
+    else {
+        if s.is_console() { s.console(mut g) } else { s.picker(mut g) }
+        s.footer(mut g)
+    }
+    if !s.modal.is_empty() { s.dialog(mut g) }
+}

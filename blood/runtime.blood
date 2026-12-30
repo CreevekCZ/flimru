@@ -1,0 +1,631 @@
+namespace flimru
+
+// PTY handles are linear. Ended sessions retain their terminal and transcript,
+// but never an open descriptor or a potentially recycled process ID.
+priv struct LiveChild {
+    priv id: str,
+    priv child: pty.Pty,
+}
+
+priv struct RunSlot {
+    priv id: str,
+    priv plan: std.json.Value,
+    priv terminal: vt.Terminal,
+    priv log: Transcript = Transcript {},
+    priv version: u64 = 1,
+    priv outcome: str = "",
+    priv failure: str = "",
+    priv stop: u64 = 0,
+    priv interrupted: bool = false,
+    priv force: bool = false,
+    priv exit_at: u64 = 0,
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv sent: u64 = 0,
+    priv resized: bool = false,
+    priv vm: std.json.Value = .Null,
+    priv poll_at: u64 = 0,
+    priv fast_until: u64 = 0,
+    priv vm_busy: bool = false,
+    priv vm_dirty: bool = false,
+    priv vm_command: str = "",
+    priv vm_queued: str = "",
+}
+
+pub struct Runtime {
+    priv opts: std.json.Value,
+    priv instance: str,
+    priv idle: u64,
+    priv runs: Vec<RunSlot> = [],
+    priv children: Vec<LiveChild> = Vec.new_linear<LiveChild>(),
+    priv next: u64 = 1,
+    priv rows: u64 = 24,
+    priv cols: u64 = 80,
+    priv viewer: str = "",
+    priv active: str = "",
+    priv file_backed: Vec<str> = [],
+    priv recent: Map<str,std.json.Value> = Map.new(),
+    priv heartbeat: u64 = 0,
+    priv viewed: bool = false,
+    priv blocked: bool = false,
+    priv quit: bool = false,
+}
+
+pub fn Runtime.open(opts: std.json.Value) -> Runtime needs { std.sys.Clock } {
+    let identity = "${std.os.current_pid()}.${std.sys.Clock.now()}"
+    Runtime { opts: opts.clone(), instance: identity, idle: owner_now_ms() }
+}
+
+priv fn RunSlot.state(r: RunSlot) -> str {
+    if !r.outcome.is_empty() { "ended" } else if r.stop > 0 { "stopping" } else { "running" }
+}
+
+priv fn RunSlot.unavailable(r: RunSlot, control: str) -> str {
+    if !r.outcome.is_empty() { return "The selected session has ended." }
+    if r.stop > 0 && control != "stop" { return "The selected session is stopping." }
+    match control {
+        "reload" | "restart" => {
+            if flag(r.plan, "hot") { return "" }
+            let reason = string(r.plan, "hot_reason")
+            if !reason.is_empty() { return reason }
+            "launch mode is not a supported debug mode"
+        },
+        "help" => if flag(r.plan, "interactive") { "" } else { "This run does not expose Flutter's interactive commands." },
+        "devtools" => if flag(r.plan, "interactive") && flag(r.plan, "animation") { "" } else { "DevTools requires an interactive Flutter debug or profile run." },
+        "toggle-animations" => if flag(r.vm, "confirmed") { "" } else { "Animation control needs an active VM Service with the timeDilation extension." },
+        "reconnect-animations" => if flag(r.plan, "animation") { "" } else { "Animation control requires a Flutter debug or profile app." },
+        "stop" => "",
+        _ => "Unknown session control.",
+    }
+}
+
+priv fn RunSlot.summary(r: RunSlot) -> std.json.Value {
+    let controls = std.json.object()
+    for control in ["reload", "restart", "stop", "help", "devtools", "toggle-animations", "reconnect-animations"] {
+        let reason = r.unavailable(control)
+        controls.push(control, if reason.is_empty() { .Null } else { .Str(reason) })
+    }
+    let o = std.json.object()
+    o.push("id", .Str(r.id.clone()))
+    o.push("configuration", field(r.plan, "configuration"))
+    o.push("device", field(r.plan, "device"))
+    o.push("state", .Str(r.state()))
+    o.push("outcome", if r.outcome.is_empty() { .Null } else { .Str(r.outcome.clone()) })
+    o.push("error_summary", if r.failure.is_empty() { .Null } else { .Str(r.failure.clone()) })
+    o.push("controls", controls.finish())
+    let label = if flag(r.plan, "animation") { "Animations: waiting" } else { "Animations: unavailable" }
+    let checking = r.vm_command == "toggle-animations" || r.vm_queued == "toggle-animations"
+    o.push("animation_state", if !r.outcome.is_empty() { .Null }
+        else if checking { .Str("Animations: checking…") }
+        else { .Str(field(r.vm, "label").as_str() ?? label) })
+    o.push("workspace", field(r.plan, "workspace"))
+    o.push("checkout", field(r.plan, "checkout"))
+    o.push("launch_directory", field(r.plan, "cwd"))
+    o.push("worktree_label", field(r.plan, "worktree_label"))
+    o.finish()
+}
+
+priv fn RunSlot.enqueue(mut r: RunSlot, text: str) -> bool {
+    if !r.outcome.is_empty() || r.pending.len() - r.sent + text.len() > 65536 { return false }
+    if r.sent != 0 {
+        let remain = std.bytes.Bytes.new()
+        remain.push_bytes(r.pending.view_range(r.sent, r.pending.len()))
+        r.pending = move remain
+        r.sent = 0
+    }
+    r.pending.push_str(text)
+    if text == "R" {
+        r.log.restart_notice = "restarting"
+        r.poll_at = 0
+        r.vm_dirty = r.vm_busy
+        r.vm = put(r.vm, "restarting", .Bool(true))
+    }
+    true
+}
+
+priv fn RunSlot.control(mut r: RunSlot, req: std.json.Value, from_viewer: bool) -> std.json.Value needs { std.sys.Clock } {
+    let control = string(req, "control")
+    let reason = r.unavailable(control)
+    if !reason.is_empty() { return problem(reason) }
+    if (control == "toggle-animations" || control == "reconnect-animations") && (!r.vm_command.is_empty() || !r.vm_queued.is_empty()) {
+        return problem("Animation control is busy; try again shortly.")
+    }
+    let key = match control {
+        "reload" => "r", "restart" => "R", "help" | "reconnect-animations" => "h", "devtools" => "v", _ => "",
+    }
+    if !key.is_empty() && !r.enqueue(key) { return problem("The Flutter input queue is full.") }
+    let message = match control {
+        "reload" => "Hot reload requested",
+        "restart" => "Hot restart requested",
+        "help" => "Flutter help requested",
+        "devtools" => "DevTools requested",
+        "stop" => {
+            if r.stop != 0 {
+                if from_viewer && flag(req, "force") {
+                    r.force = true
+                    "Force stop requested"
+                } else { "Stop already requested" }
+            } else {
+                r.stop = owner_now_ms()
+                let _ = r.enqueue("q")
+                "Stop requested"
+            }
+        },
+        _ => {
+            r.vm_queued = control.clone()
+            if control == "reconnect-animations" { r.fast_until = owner_now_ms() + 5000 }
+            r.poll_at = 0
+            if control == "toggle-animations" { "Animation change requested" } else { "VM Service reconnect requested" }
+        },
+    }
+    let o = std.json.object()
+    o.push("message", .Str(message))
+    o.push("session", r.summary())
+    o.finish()
+}
+
+priv fn RunSlot.screen(r: RunSlot, req: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("version", .from_u64(r.version))
+    if number(req, "version") != r.version {
+        o.push("text", .Str(r.terminal.format_vt(10000)))
+        // Preserve the cursor's explicit line breaks, not the unused grid below.
+        let plain = r.terminal.format_plain(10000)
+        let end = plain.len()
+        let row = r.terminal.rows()
+        while row > r.terminal.cursor().row + 1 && end > 0 && plain.byte(end - 1) == 10 {
+            if !r.terminal.row_text(row - 1).trim().is_empty() { break }
+            row -= 1
+            end -= 1
+        }
+        o.push("plain", .Str(plain[0..end].clone()))
+    }
+    o.finish()
+}
+
+priv fn RunSlot.logs(r: RunSlot, req: std.json.Value) -> std.json.Value {
+    let data = r.log.page(req)
+    let o = std.json.object()
+    for k in ["text", "cursor", "end_cursor", "truncated"] { o.push(k, field(data, k)) }
+    o.push("state", .Str(r.state()))
+    o.push("outcome", if r.outcome.is_empty() { .Null } else { .Str(r.outcome.clone()) })
+    o.push("error_summary", if r.failure.is_empty() { .Null } else { .Str(r.failure.clone()) })
+    o.finish()
+}
+
+priv fn RunSlot.finish(mut r: RunSlot, outcome: str, failed: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let final_bytes = r.log.feed("", true)
+    r.terminal.feed(final_bytes)
+    r.outcome = outcome.clone()
+    if failed && r.stop == 0 { r.failure = failure_summary(r.log.tail(65536), outcome) }
+    r.version += 1
+    let truncated = r.log.offset > 0 || r.log.text.len() > 262144
+    let tail = r.log.tail(262144)
+    let skip = if truncated { (tail.find("\n") ?? tail.len()).saturating_add(1) } else { 0 }
+    let start = std.num.min(skip, tail.len())
+    archive(put(r.plan, "truncated", .Bool(truncated)), r.summary(), tail[start..tail.len()])
+    // Drop launch secrets and VM service URLs promptly when the PTY exits.
+    r.vm = .Null
+    r.log.service = ""
+    r.pending.clear()
+    let kept = std.json.object()
+    for key in ["configuration", "device", "workspace", "checkout", "cwd", "worktree_label", "flavor"] {
+        kept.push(key, field(r.plan, key))
+    }
+    r.plan = kept.finish()
+}
+
+priv fn runtime_spawn(plan: std.json.Value, rows: u64, cols: u64) -> pty.Pty needs { pty.PtySys } fails { std.sys.IoError } {
+    let args: Vec<str> = []
+    for arg in array(field(plan, "args")) { args.push(arg.as_str() ?? "") }
+    let env: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("CLICOLOR", "1"), ("CLICOLOR_FORCE", "1"), ("FORCE_COLOR", "3")]
+    if field(plan, "env") is .Object { keys, values } {
+        for i in 0..keys.len() { env.push((keys[i].clone(), values[i].as_str() ?? "")) }
+    }
+    let options = pty.SpawnOptions {
+        cwd: string(plan, "cwd"),
+        env: .Overlay { set: move env, unset: ["NO_COLOR"] },
+        size: pty.WinSize.new(rows.to_u16(), cols.to_u16()),
+    }
+    pty.Pty.spawn(string(plan, "executable"), args, options)?
+}
+
+priv fn Runtime.conflict(host: Runtime, plan: std.json.Value) -> str {
+    let device = field(plan, "device")
+    let id = string(device, "id")
+    let name = string(device, "name")
+    let config = string(plan, "configuration")
+    if id.is_empty() || string(plan, "executable").is_empty() || config.is_empty() { return "Invalid launch plan." }
+    for run in host.runs {
+        if !run.outcome.is_empty() || string(field(run.plan, "device"), "id") != id { continue }
+        if string(run.plan, "workspace") != string(plan, "workspace") {
+            if flag(run.plan, "needs_device") && flag(plan, "needs_device") {
+                let tree = field(run.plan, "worktree_label").as_str() ?? "another worktree"
+                return "$name is in use by $tree in this window. Stop that run or choose another device."
+            }
+            continue
+        }
+        let one_off = flag(plan, "custom") || flag(run.plan, "custom")
+        let same = !string(plan, "fingerprint").is_empty() && string(plan, "fingerprint") == string(run.plan, "fingerprint")
+        if config == string(run.plan, "configuration") || (one_off && same) {
+            return "Already running: $config on $name. Choose another device or configuration."
+        }
+    }
+    ""
+}
+
+// Only the owner's original checkout writes the user's state file. A linked
+// checkout keeps its selection until this owner exits, including across detach.
+priv fn remember_picker(opts: std.json.Value, plan: std.json.Value, mut recent: Map<str,std.json.Value>) needs { std.sys.Fs, std.sys.Clock } {
+    if flag(plan,"custom") { return }
+    let workspace = string(plan,"workspace")
+    let selected = put(put(.Null,"last_device",field(field(plan,"device"),"id")),"last_config",field(plan,"configuration"))
+    if workspace == string(opts,"project") {
+        let _ = save_selection(string(opts,"state"),selected)
+    } else {
+        recent.insert(workspace,selected)
+    }
+}
+
+priv fn picker_recent(opts: std.json.Value, workspace: str, recent: Map<str,std.json.Value>) -> std.json.Value {
+    if workspace.is_empty() || workspace == string(opts,"project") { return .Null }
+    // An unvisited sibling has no selection. Do not fall back to the origin.
+    recent.get(workspace) ?? std.json.object().finish()
+}
+
+priv fn Runtime.start(mut host: Runtime, req: std.json.Value, attached: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, pty.PtySys } {
+    let plans = array(field(req, "plans"))
+    if plans.is_empty() { return problem("Select at least one launch target.") }
+    let active = host.children.len_linear()
+    if active + plans.len() > 8 { return problem("Only ${8 - active} session slot(s) free. Select fewer devices or stop a session.") }
+    let ids: Vec<str> = []
+    for plan in plans {
+        let reason = host.conflict(plan)
+        if !reason.is_empty() { return problem(reason) }
+        let id = string(field(plan, "device"), "id")
+        if ids.contains(id) { return problem("A device cannot appear twice in a batch.") }
+        ids.push(id)
+    }
+    let additions: Vec<RunSlot> = []
+    for plan in plans {
+        let id = "${host.instance}-${host.next}"
+        host.next += 1
+        let now = std.time.wall_ns().to_u64() / 1000000
+        let slot = RunSlot { id: id.clone(), plan: put(plan, "started_millis", .from_u64(now)), terminal: vt.Terminal.new(host.rows, host.cols) }
+        slot.log.watch_vm = flag(plan, "animation")
+        match try runtime_spawn(plan, host.rows, host.cols) {
+            .Ok(child) => {
+                if child.wait_handle().as_raw_fd() is .Some(fd) {
+                    if (try std.os.fcntl_nonblocking(fd, true)).is_err() {
+                        let _ = pty.Pty.kill_and_close(move child)
+                        slot.finish("Cannot start: failed to make the PTY nonblocking.", true)
+                        if plans.len() == 1 { return problem(slot.outcome) }
+                        additions.push(move slot)
+                        continue
+                    }
+                }
+                host.children.push_linear(LiveChild { id, child: move child })
+            },
+            .Err(e) => {
+                let err = "Cannot start: ${e.path}"
+                let _ = slot.log.feed("$err\n", false)
+                slot.terminal.feed_str(err)
+                slot.finish(err, true)
+                if plans.len() == 1 { return problem(err) }
+            },
+        }
+        additions.push(move slot)
+    }
+    if active == 0 { host.runs.clear() }
+    while host.runs.len() + additions.len() > 8 {
+        let old = host.runs.len()
+        for i in 0..host.runs.len() {
+            if !host.runs[i].outcome.is_empty() { old = i
+                break }
+        }
+        if old == host.runs.len() { return problem("No console slots available.") }
+        if (try host.runs.remove(old)).is_err() { return problem("No console slots available.") }
+    }
+    host.active = additions[0].id.clone()
+    remember_picker(host.opts,additions[0].plan,mut host.recent)
+    let result = if !attached { additions[0].summary() }
+        else { put(additions[0].summary(), "flavor", field(additions[0].plan, "flavor")) }
+    for item in move additions { host.runs.push(move item) }
+    host.idle = owner_now_ms()
+    result
+}
+
+priv fn RunSlot.advance(mut run: RunSlot, mut child: pty.Pty, now: u64, rows: u64, cols: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    if run.resized {
+        run.resized = (try child.resize(pty.WinSize.new(rows.to_u16(), cols.to_u16()))).is_err()
+    }
+    if run.pending.len() > run.sent {
+        let wrote = child.write_some(run.pending.view_range(run.sent, run.pending.len())) ?? 0
+        run.sent += wrote
+        if run.sent == run.pending.len() {
+            run.pending.clear()
+            run.sent = 0
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 131072 {
+        let n = child.read_within(mut buf, std.time.millis(0)) ?? 0
+        if n == 0 { break }
+    }
+    if !buf.is_empty() {
+        let previous = run.log.service.clone()
+        let normalized = run.log.feed(buf, false)
+        if previous != run.log.service { run.poll_at = 0 }
+        run.terminal.feed(normalized)
+        run.version += 1
+    }
+    if child.try_wait() is .Some(_) {
+        if run.exit_at == 0 { run.exit_at = now }
+        if child.is_eof() || now >= run.exit_at + 2000 || (buf.is_empty() && now >= run.exit_at + 300) { return true }
+    } else if run.stop != 0 {
+        if run.force || now >= run.stop + 8000 { return true }
+        if !run.interrupted && now >= run.stop + 1000 {
+            run.interrupted = (try child.signal(.Interrupt)).is_ok()
+        }
+    }
+    false
+}
+
+priv fn Runtime.advance(mut host: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, pty.PtySys } {
+    if host.children.is_empty_linear() { return }
+    let now = owner_now_ms()
+    let children = std.mem.replace(mut host.children, Vec.new_linear<LiveChild>())
+    for live in move children {
+        let LiveChild { id, child } = move live
+        let done = true
+        for run in mut host.runs {
+            if run.id != id { continue }
+            done = run.advance(mut child, now, host.rows, host.cols)
+            break
+        }
+        if done {
+            let status = if child.try_wait().is_some() { pty.Pty.close(move child) } else { pty.Pty.kill_and_close(move child) }
+            let outcome = match status {
+                .Exited(0) => "Success",
+                .Exited(code) => "Exited with code $code",
+                .Signaled(sig) => "Terminated by $sig",
+                .Unknown => "Unknown exit status",
+            }
+            for run in mut host.runs {
+                if run.id == id { run.finish(outcome, !status.is_success()) }
+            }
+        } else { host.children.push_linear(LiveChild { id, child: move child }) }
+    }
+    host.idle = now
+}
+
+
+// VM polling uses the owner's scoped worker. One request per session may
+// be in flight, plus a user command waiting behind a periodic poll. A late
+// response after a restart must preserve the requested dilation factor.
+pub fn Runtime.monitor(mut host: Runtime, inbox: std.sync.Channel<std.json.Value>, replies: std.sync.Channel<std.json.Value>) needs { std.sys.Clock } {
+    let now = owner_now_ms()
+    while replies.try_recv() is .Ok(response) {
+        let id = string(response, "id")
+        for r in mut host.runs {
+            if r.id != id || !r.outcome.is_empty() { continue }
+            r.vm = field(response, "vm")
+            if r.vm_dirty { r.vm = put(r.vm, "restarting", .Bool(true)) }
+            r.vm_busy = false
+            r.vm_dirty = false
+            r.vm_command = ""
+        }
+    }
+    for r in mut host.runs {
+        if r.stop != 0 || !r.outcome.is_empty() || !r.log.watch_vm { continue }
+        if !r.log.restart_notice.is_empty() {
+            r.fast_until = now + if r.log.restart_notice == "restarting" { 20000 } else { 2000 }
+            r.log.restart_notice = ""
+            r.vm_dirty = r.vm_busy
+            r.vm = put(r.vm, "restarting", .Bool(true))
+            r.poll_at = 0
+        }
+        if r.vm_busy || now < r.poll_at { continue }
+        let query = std.json.object()
+        query.push("id", .Str(r.id.clone()))
+        query.push("vm", r.vm.clone())
+        query.push("vm_file", field(r.plan, "vm_file"))
+        query.push("animation", .Bool(true))
+        query.push("reported", .Str(r.log.service.clone()))
+        query.push("command", .Str(r.vm_queued.clone()))
+        if inbox.try_send(query.finish()).is_ok() {
+            r.vm_command = r.vm_queued.clone()
+            r.vm_queued = ""
+            r.vm_busy = true
+            let period: u64 = if now < r.fast_until { 100 }
+                else if string(r.vm, "endpoint").is_empty() && !string(r.plan, "vm_file").is_empty() { 250 }
+                else { 1000 }
+            r.poll_at = now + period
+        }
+    }
+}
+
+priv fn viewer_alive(viewer: str) -> bool needs { std.sys.Process } {
+    let pid = std.num.parse_u64(viewer) ?? return true
+    if pid == 0 || pid > 2147483647 { return false }
+    let cmd = std.sys.command("/bin/kill")
+    cmd.args = ["-0", "$pid"]
+    cmd.timeout_ns = 200000000
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    result.is_some()
+}
+
+// A stopped or hung viewer still has a valid PID. Only traffic from the
+// attached terminal can renew its lease, including while a modal is open.
+priv fn Runtime.expire_viewer(mut host: Runtime, now: u64) {
+    if !host.viewer.is_empty() && now >= host.heartbeat + 10000 {
+        host.viewer = ""
+        host.blocked = false
+        host.idle = now
+    }
+}
+
+pub fn Runtime.shutting_down(host: Runtime) -> bool { host.quit }
+
+pub fn Runtime.handle(mut host: Runtime, req: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, pty.PtySys } {
+    let action = string(req, "action")
+    let viewer = field(req, "_viewer")
+    let token = if viewer.is_null() { "" } else { viewer.as_str() ?? viewer.encode() }
+    let now = owner_now_ms()
+    host.expire_viewer(now)
+    let attached = !token.is_empty() && token == host.viewer
+    if !token.is_empty() && !attached && action != "attach" && action != "settings" {
+        return problem("This terminal is no longer attached.")
+    }
+    if attached { host.heartbeat = now }
+    if host.quit { return problem("Workspace owner is shutting down.") }
+    if action == "settings" {
+        let paths: Vec<std.json.Value> = []
+        for workspace in host.file_backed { paths.push(.Str(workspace.clone())) }
+        let reply = put(put(.Null, "options", host.opts), "file_backed", list(paths))
+        let selected = picker_recent(host.opts,string(req,"workspace"),host.recent)
+        if !selected.is_null() { return put(reply,"recent",selected) }
+        return reply
+    }
+    if action == "file-backed" {
+        let workspace = string(req, "file_workspace")
+        if !workspace.is_empty() && !host.file_backed.contains(workspace) { host.file_backed.push(workspace) }
+        return parse("{}")
+    }
+    if action == "attach" {
+        if token.is_empty() { return problem("Missing viewer identity.") }
+        if !attached && !host.viewer.is_empty() && viewer_alive(host.viewer) {
+            return problem("Another Flimru window is attached. Detach it with Ctrl+T first.")
+        }
+        host.viewer = token
+        host.heartbeat = now
+        host.viewed = true
+        host.blocked = false
+        let active = ""
+        for r in host.runs {
+            if !r.outcome.is_empty() { continue }
+            if active.is_empty() || r.id == host.active { active = r.id.clone() }
+        }
+        host.active = active.clone()
+        return put(.Null, "active", .Str(active))
+    }
+    if action == "start" {
+        if host.blocked && !attached { return problem("Finish or dismiss the open Flimru dialog or console review, then retry.") }
+        let project = string(field(req, "destination"), "workspace")
+        let remembered = host.file_backed.contains(project)
+        let wire = if remembered { put(req, "file_workspace", .Str(project.clone())) } else { req.clone() }
+        let verified = verified_start(host.opts, wire, attached)
+        if !string(verified, "error").is_empty() { return verified }
+        if !remembered && !project.is_empty() && string(req, "file_workspace") == project { host.file_backed.push(project) }
+        let result = host.start(verified, attached)
+        if !string(result, "error").is_empty() {
+            for p in array(field(verified, "plans")) { cleanup_plan(p) }
+        }
+        return result
+    }
+    if action != "sessions" && action != "control" && action != "logs" && !attached {
+        return problem("This terminal is no longer attached.")
+    }
+    if action == "tick" {
+        host.blocked = flag(req, "blocked")
+        return parse("{}")
+    }
+    if action == "resize" {
+        host.rows = std.num.clamp(number(req, "rows"), 2, 512)
+        host.cols = std.num.clamp(number(req, "cols"), 2, 1024)
+        for r in mut host.runs {
+            r.terminal.resize(host.rows, host.cols)
+            r.resized = true
+            r.version += 1
+        }
+        return parse("{}")
+    }
+    if action == "detach" || action == "quit" {
+        host.viewer = ""
+        host.blocked = false
+        host.idle = now
+        if action == "quit" {
+            host.shutdown()
+        }
+        return parse("{}")
+    }
+    let id = string(req, "id")
+    if action == "sessions" && field(req, "id").is_null() {
+        let sessions: Vec<std.json.Value> = []
+        for r in host.runs {
+            sessions.push(if attached { put(r.summary(),"flavor",field(r.plan,"flavor")) } else { r.summary() })
+        }
+        let listing = put(.Null, "sessions", list(sessions))
+        if attached { return put(listing, "active", .Str(host.active.clone())) }
+        return listing
+    }
+    if !id.contains("-") { return problem("Invalid session ID. Use the full ID shown in the session list.") }
+    if !id.starts_with("${host.instance}-") { return problem("That session ID belongs to an earlier or different Flimru instance. List sessions for current IDs.") }
+    let remove_at = host.runs.len()
+    let index: u64 = 0
+    for r in mut host.runs {
+        if r.id != id { index += 1
+            continue }
+        match action {
+            "sessions" => return r.summary(),
+            "control" => return r.control(req, attached),
+            "logs" => return r.logs(req),
+            "screen" => return r.screen(req),
+            "focus" => {
+                host.active = id.clone()
+                return parse("{}")
+            },
+            "input" => {
+                if !r.enqueue(string(req,"text")) { return problem("Session ended or Flutter input queue full.") }
+                return parse("{}")
+            },
+            "close" => {
+                if r.outcome.is_empty() { return problem("Stop the session before closing its tab.") }
+                remove_at = index
+                break
+            },
+            _ => return problem("Unknown Flimru request."),
+        }
+    }
+    if remove_at < host.runs.len() {
+        if (try host.runs.remove(remove_at)).is_err() { return problem("Console already closed.") }
+        if host.active == id {
+            host.active = if host.runs.is_empty() { "" } else { host.runs[std.num.min(remove_at, host.runs.len() - 1)].id.clone() }
+        }
+        return parse("{}")
+    }
+    problem("Unknown or no longer retained session. List sessions for current IDs.")
+}
+
+pub fn Runtime.pump(mut host: Runtime) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, pty.PtySys } {
+    host.advance()
+    let now = owner_now_ms()
+    host.expire_viewer(now)
+    if !host.viewer.is_empty() || !host.children.is_empty_linear() { host.idle = now
+        return false }
+    let retention: u64 = if !host.runs.is_empty() { 15000 } else if host.viewed { 0 } else { 4000 }
+    host.quit || now >= host.idle + retention
+}
+
+pub fn Runtime.close(move host: Runtime) needs { pty.PtySys, std.os.Libc } {
+    let Runtime { children, .. } = move host
+    for child in move children {
+        let LiveChild { id: _, child: p } = move child
+        let _ = pty.Pty.kill_and_close(move p)
+    }
+}
+
+
+pub fn Runtime.shutdown(mut host: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, pty.PtySys } {
+    let now = owner_now_ms()
+    host.quit = true
+    for run in mut host.runs {
+        if run.outcome.is_empty() {
+            run.stop = now
+            let _ = run.enqueue("q")
+        }
+    }
+    while !host.children.is_empty_linear() {
+        host.advance()
+        if !host.children.is_empty_linear() { std.time.sleep(std.time.millis(5)) }
+    }
+}

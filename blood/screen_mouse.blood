@@ -1,0 +1,166 @@
+namespace flimru
+
+priv fn Viewer.dialog_mouse(mut s: Viewer, x: u64, y: u64, wheel: bool, up: bool) {
+    if s.modal == "actions" {
+        if wheel {
+            let last = s.commands(true).len().saturating_sub(1)
+            s.menu = if up { s.menu.saturating_sub(3) } else { std.num.min(s.menu+3,last) }
+        } else if x >= 2 && x < s.width-2 && y >= 2 && y < s.height-3 {
+            s.menu = s.menu_first()+y-2
+            s.activate_menu()
+        }
+        return
+    }
+    if s.modal == "details" {
+        if s.message == "Help · Flimru" && !wheel { s.modal = ""; return }
+        if wheel {
+            let last = s.dialog_lines().len().saturating_sub(s.menu_height())
+            s.dialog_top = if up { s.dialog_top.saturating_sub(3) } else { std.num.min(s.dialog_top+3,last) }
+        } else if y == s.height-3 { s.modal = "" }
+        return
+    }
+    if wheel { return }
+    let dx = x.saturating_sub(s.dialog_x())
+    let dy = y.saturating_sub(s.dialog_y())
+    if s.modal == "quit" && dy == 5 {
+        if dx >= 2 && dx < 10 { s.exiting = true; s.quit = true }
+        else if dx >= 14 && dx < 24 { s.modal = s.confirm_over.clone() }
+    } else if s.modal == "custom" {
+        if x < s.dialog_x()+2 || x >= s.width-s.dialog_x()-2 { return }
+        if dy == 7 {
+            if dx < 13 { s.action("next") }
+            else if dx >= 15 && dx < 27 { s.modal = ""; s.custom = false }
+        } else if dy >= 2 && dy <= 4 {
+            s.custom_focus(dy-2)
+            if dy == 3 { s.mode = (s.mode+1)%3; s.detail = "" }
+        }
+    } else if s.modal == "export" {
+        if dy == 2 && x >= s.dialog_x()+2 && x < s.width-s.dialog_x()-2 { s.export_focus = 0; s.insert_at = s.path.len() }
+        if dy == 5 && dx >= 2 && dx < 12 && s.export_ready() { s.queue(view_request("export")) }
+        if dy == 5 && dx >= 14 && dx < 24 { s.modal = "" }
+    }
+}
+
+pub fn Viewer.mouse(mut s: Viewer, kind: u8, button: u8, x: u64, y: u64) {
+    let up = kind == terminal.MOUSE_SCROLL_UP
+    let wheel = up || kind == terminal.MOUSE_SCROLL_DOWN
+    let down = kind == terminal.MOUSE_PRESS && button == 0
+    if s.width < 34 || s.height < 12 {
+        if down && y == 1 { s.action("quit") }
+        return
+    }
+    if !s.modal.is_empty() {
+        if wheel || down { s.dialog_mouse(x,y,wheel,up) }
+        return
+    }
+    if s.is_history() {
+        if wheel {
+            for _ in 0..3 { s.history_key(if up { terminal.KEY_UP } else { terminal.KEY_DOWN }) }
+        } else if down && s.page == "Saved runs" && x > 0 && x < s.width-1 && y >= 4 && y < s.height-2 {
+            let i = s.history_first()+y-4
+            if i < s.rows.len() { s.selected = i; s.action("next") }
+        }
+        return
+    }
+    if kind == terminal.MOUSE_RELEASE && button == 0 {
+        if s.dragging {
+            let p = s.point(x.saturating_sub(1),y.saturating_sub(4))
+            s.mark(p,true)
+            if s.drag_moved { s.take_copy() } else { s.clear_selection() }
+        }
+        s.scroll_drag = false
+        return
+    }
+    if wheel {
+        if y == 1 && !s.dragging {
+            s.toolbar = true
+            let cap = s.commands(false).len()-1
+            s.focus = if up { s.focus.saturating_sub(1) } else { std.num.min(cap,s.focus+1) }
+        } else if s.review {
+            let n = s.filtered.len()
+            s.scroll = if up { s.scroll.saturating_sub(3) } else { std.num.min(s.scroll+3,n.saturating_sub(s.body())) }
+        } else if s.is_console() {
+            if !s.dragging { s.clear_selection() }
+            s.terminal.scroll(.Delta(if up { 3i64 } else { -3i64 }))
+            if s.dragging {
+                let p = s.point(x.saturating_sub(1),y.saturating_sub(4))
+                s.mark(p,true)
+            }
+        } else {
+            s.selected = if up { s.selected.saturating_sub(1) } else { std.num.min(s.rows.len().saturating_sub(1),s.selected+1) }
+            s.config_required = false
+        }
+        return
+    }
+    if kind == terminal.MOUSE_DRAG && button == 0 && s.dragging {
+        let p = s.point(x.saturating_sub(1),y.saturating_sub(4))
+        s.mark(p,true)
+        s.edge = if y <= 4 { 1i64 } else if y >= s.height-6 { -1i64 } else { 0i64 }
+        return
+    }
+    let bar = if s.is_console() { s.width-2 } else { s.picker_width()-2 }
+    if (down && x == bar && y >= 4 && y < s.height-5) || (kind == terminal.MOUSE_DRAG && s.scroll_drag) {
+        s.scroll_drag = true
+        let capacity = std.num.max(1,s.body()-1)
+        let at = std.num.min(y.saturating_sub(4),capacity)
+        if s.is_console() {
+            s.clear_selection()
+            s.terminal.scroll(.Bottom)
+            let offset = s.terminal.scrollback_len()*(capacity-at)/capacity
+            s.terminal.scroll(.Delta(offset.to_i64()))
+        } else { s.selected = s.rows.len().saturating_sub(1)*at/capacity }
+        return
+    }
+    if !down { return }
+    let buttons = s.buttons()
+    s.toolbar = false
+    s.clear_selection()
+    if y == 1 {
+        for b in buttons {
+            if x >= b.x && x < b.x+b.width { s.action(b.action); return }
+        }
+        return
+    }
+    if y == 2 {
+        if s.sessions.is_empty() {
+            if x < 10 { s.action("devices") }
+            else if x < 26 && !s.chosen.is_empty() { s.goto("Configuration") }
+        } else {
+            let w = s.tab_width()
+            let i = x/w
+            if !s.review && i < s.sessions.len() {
+                if x%w == w-1 && string(s.sessions[i],"state") == "ended" {
+                    s.queue(put(view_request("close"),"id",field(s.sessions[i],"id")))
+                } else { s.pick_tab(i) }
+            }
+        }
+        return
+    }
+    if s.is_console() {
+        if !s.review && s.columns()*s.body() <= 65536 && x >= 1 && x <= s.columns() && y >= 4 && y < s.height-5 {
+            s.dragging = true
+            s.drag_origin = .Some(s.terminal.viewport_offset())
+            let p = s.point(x-1,y-4)
+            s.anchor = p
+            s.cursor = p
+        }
+        return
+    }
+    if y == s.height-4 {
+        if s.filtering || s.filter_active || !s.filter.is_empty() {
+            if x >= s.width-8 { s.clear_filter() }
+            else if x >= s.width-16 && s.filtering { s.filtering = false }
+            else { s.action("filter") }
+        } else if x >= s.width-11 { s.action("filter") }
+        return
+    }
+    if s.is_tree() && y == s.height-2 && x < 16 { s.action("next"); return }
+    if y < 4 || y >= s.height-5 || x >= s.picker_width()-1 { return }
+    let index = s.first()+(y-4)/2
+    if index < s.rows.len() {
+        s.selected = index
+        s.config_required = false
+        if s.page == "Devices" && x == 4 { s.action("favorite") }
+        else if s.page == "Devices" && s.multi && x >= 6 && x <= 8 { s.action("check") }
+    }
+}

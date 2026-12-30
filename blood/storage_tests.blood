@@ -1,0 +1,73 @@
+namespace flimru
+
+test "state edits preserve symlinks, existing favorites and damaged settings" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("flimru-preferences")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let path = "$root/settings"
+        let link = "$root/state.json"
+        std.os.symlink(path,link)?
+        let star = parse(r#"{"action":"favorite","device":{"id":"a","name":"Phone","platform":"ios"}}"#)
+        assert !string(save_selection(link,star),"error").is_empty()
+        assert !std.sys.Fs.exists(path)?
+        std.sys.write_text(path,r#"{"favorites":[],"last_config":"First"}"#)?
+        let state = save_selection(link,star)
+        assert string(state,"last_config") == "First"
+        assert field(state,"favorites").len() == 1
+        let saved = save_selection(path,parse(r#"{"last_config":"Second","last_device":"a"}"#))
+        assert field(saved,"favorites").len() == 1
+        assert string(load_state(link),"last_config") == "Second"
+        assert (std.sys.stat_mode(std.os.lstat_bytes(path)?) & 511) == 384
+        assert std.sys.stat_meta(std.os.lstat_bytes(link)?).kind == .Symlink
+        std.sys.write_text(path,"{broken")?
+        assert !string(save_selection(link,star),"error").is_empty()
+        assert std.sys.Fs.read_regular_bounded(path,32)?.to_str()? == "{broken"
+    }
+}
+
+test "private history prunes by start, redacts define files and fails closed" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("flimru-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text("$root/vars.json",r#"{"API":"private-from-file"}"#)?
+        let p = parse(r#"{"env":{"TOKEN":"private-env"},"args":["--dart-define=INLINE=private-inline","--dart-define-from-file","vars.json"],"task_values":["private-task"],"configuration":"Example","device":{"name":"Sample"}}"#)
+        for k in ["project","workspace","cwd"] { p = put(p,k,.Str(root.clone())) }
+        p = put(p,"state",.Str("$root/state.json"))
+        let encoded = std.enc.base64_str("INLINE=private-inline",.Standard)
+        let message = "private-env private-task private-inline private-from-file $encoded\n"
+        for i in 1..13 {
+            let item = put(p,"started_us",.from_u64(i*1000))
+            archive(item,parse(r#"{"id":"owner-2","outcome":"Done"}"#),message)
+        }
+        let items = field(history(p,.Null),"runs")
+        assert items.len() == 10
+        assert number(items.at(0) ?? .Null,"started_millis") == 12
+        assert number(items.at(9) ?? .Null,"started_millis") == 3
+        let req = put(.Null,"id",field(items.at(0) ?? .Null,"id"))
+        let clean = string(history(p,req),"text")
+        assert clean.contains("[redacted]")
+        assert !clean.contains("private-") && !clean.contains(encoded)
+        std.sys.Fs.remove("$root/vars.json")?
+        archive(p,parse(r#"{"id":"owner-3","outcome":"Done"}"#),message)
+        let head = field(history(p,.Null),"runs").at(0) ?? .Null
+        assert string(head,"outcome") == "Output withheld"
+    }
+}
+
+test "guard against competing for an old endpoint leaves lock and contents intact" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("flimru-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/old.lock"
+        assert !occupied_lock(path)
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.os.write_all(fd,"unchanged")?
+        assert !occupied_lock(path)
+        std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?
+        assert occupied_lock(path)
+        assert std.sys.Fs.read_regular_bounded(path,32)?.to_str()? == "unchanged"
+    }
+}

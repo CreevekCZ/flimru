@@ -1,0 +1,102 @@
+namespace flimru
+
+// The viewer owns at most one clipboard process. Pump its nonblocking pipe
+// between frames and reap on replacement, exit or the two-second deadline.
+linear struct CopyJob {
+    child: std.sys.IoChild,
+    data: std.bytes.Bytes,
+    offset: u64,
+    deadline: u64,
+}
+
+priv fn cancel_copy(move jobs: Vec<CopyJob>) needs { std.sys.Process } {
+    jobs.drain_with { move job =>
+        let CopyJob { child, data: _, offset: _, deadline: _ } = move job
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+priv fn start_copy(mut jobs: Vec<CopyJob>, command: std.sys.Command, text: str, now: u64) -> bool needs { std.sys.Process } {
+    cancel_copy(std.mem.replace(mut jobs,Vec.new_linear<CopyJob>()))
+    let options = std.sys.SpawnOptions { stdin:.Pipe, stdout:.Null, stderr:.Null, own_group:true, reset_sigpipe:true }
+    let child = std.sys.spawn_io(command,options) ?? return false
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(text)
+    jobs.push_linear(CopyJob { child: move child, data, offset:0, deadline:now+2000000000 })
+    true
+}
+
+priv fn poll_copy(mut jobs: Vec<CopyJob>, now: u64) -> str needs { std.sys.Process } {
+    let .Ok(job) = try jobs.pop_linear() else { return "" }
+    let CopyJob { child, data, offset, deadline } = move job
+    let failed = false
+    while offset < data.len() && now < deadline {
+        match try child.write_some(data.view_range(offset,data.len())) {
+            .Ok(n) => { if n == 0 { break }; offset += n },
+            .Err(e) => { failed = e.kind != .WouldBlock; break },
+        }
+        if offset == data.len() { child.close_stdin() }
+    }
+    let status = try child.try_wait()
+    if status is .Ok(.Some(_)) {
+        let exit = std.sys.IoChild.close_exit(move child) ?? .Unknown
+        if exit is .Code(0) && offset == data.len() { return "Copied to clipboard." }
+        return "Could not copy selection."
+    }
+    if failed || status.is_err() || now >= deadline {
+        std.sys.IoChild.abort(move child)
+        if now >= deadline { return "The system clipboard timed out." }
+        return "Could not copy selection."
+    }
+    jobs.push_linear(CopyJob { child:move child, data, offset, deadline })
+    ""
+}
+
+pub fn Viewer.clipboard(mut s: Viewer, mut host: terminal.Host, mut jobs: Vec<CopyJob>, now: u64)
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Process } {
+    let copied = std.mem.take(mut s.copy)
+    if std.os.macos() && std.sys.Env.var("SSH_TTY").is_none() && std.sys.Env.var("SSH_CONNECTION").is_none() {
+        let command = std.sys.command("/usr/bin/pbcopy")
+        let vars: Vec<str> = ["LC_ALL=en_US.UTF-8"]
+        for pair in std.sys.Env.vars() {
+            if pair.0 != "LC_ALL" { vars.push("${pair.0}=${pair.1}") }
+        }
+        command.env = .Some(vars)
+        if start_copy(mut jobs,command,copied,now) { s.report("Copying selection…") }
+        else { s.report("Could not copy selection.") }
+    } else {
+        let sequence = terminal.clip_seq(copied).replace("\x07","\x1b\\")
+        if !sequence.is_empty() && host.write(sequence) { s.report("Copy requested. Terminal clipboard permission may be required.") }
+        else { s.report("Could not copy selection.") }
+    }
+}
+
+test "local clipboard jobs deliver Unicode, replace stalled jobs, time out and reap on exit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("flimru-clipboard")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let jobs = Vec.new_linear<CopyJob>()
+        defer cancel_copy(move jobs)
+        let stalled = std.sys.command("/bin/sleep")
+        stalled.args = ["30"]
+        let text = ""
+        for _ in 0..8192 { text.push("café界\n") }
+        assert start_copy(mut jobs,stalled,text,0)
+        assert poll_copy(mut jobs,0).is_empty()
+        assert poll_copy(mut jobs,2000000000).contains("timed out")
+        assert start_copy(mut jobs,stalled,text,0)
+        let sink = std.sys.command("/bin/sh")
+        sink.cwd = tmp.path().clone()
+        sink.args = ["-c","cat > sink"]
+        assert start_copy(mut jobs,sink,text,0)
+        let result = ""
+        let start = std.sys.Clock.now()
+        while result.is_empty() {
+            result = poll_copy(mut jobs,std.sys.Clock.now()-start)
+        }
+        assert result == "Copied to clipboard."
+        assert std.sys.Fs.read_text(std.path.join(tmp.path(),"sink"))? == text
+        assert jobs.is_empty_linear()
+        assert start_copy(mut jobs,stalled,text,0)
+    }
+}

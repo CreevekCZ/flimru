@@ -1,0 +1,238 @@
+namespace flimru
+
+test "catalog JSONC preserves string literals and rejects unsupported syntax" {
+    let v = jsonc("\u{feff}{/* note */\"url\":\"https://demo/x,//\",// comment\n\"items\":[1,2,],}")
+    assert string(v, "url") == "https://demo/x,//"
+    assert field(v, "items").len() == 2
+    for invalid in ["{key: 1}", "{'x': 1}", "[1 2]", "/*", "[1,,2]", "[,]", "{,}", "[+1]"] {
+        assert jsonc(invalid).is_null()
+    }
+}
+
+test "catalog normalizes only options before the first separator" {
+    provide { std.sys.SystemEnv } {
+        let v = parse("{\"program\":\"lib/app.dart\",\"cwd\":\"app\",\"flutterMode\":\"profile\",\"toolArgs\":[\"-d\",\"old\",\"--\"],\"args\":[\"--release\",\"-d\",\"other\"],\"env\":{\"A\":3,\"B\":true}}")
+        let warnings: Vec<std.json.Value> = []
+        let cfg = launch_entry(v, "/test/root", "App", mut warnings)
+        let args = flutter_argv(cfg, "phone one", false, list([]))
+        assert args == parse("[\"run\",\"--device-id\",\"phone one\",\"--profile\",\"--target\",\"/test/root/app/lib/app.dart\",\"--\",\"--release\",\"-d\",\"other\"]")
+        assert string(field(cfg, "env"), "B") == "true"
+        assert string(field(cfg, "env"), "A") == "3"
+        assert !test_entry(cfg)
+        assert launch_flavor(app_options(cfg)).is_empty()
+        let with_modes = parse("{\"args\":[\"--profile\",\"--debug=true\"]}")
+        assert flutter_argv(with_modes, "one", false, list([])).is_null()
+        let vars = expand_vars(r"${workspaceRoot}/${workspaceFolderBasename}", "/example")
+        assert vars.as_str() == .Some("/example/example")
+        assert string(expand_vars(r"${file}", "/root"), "error").contains("Unsupported VS Code variable")
+    }
+}
+
+test "catalog handles diagnostic banners duplicate IDs and debug-only simulators" {
+    let rows = machine_devices("[!] doctor\n[{\"id\":\"a\",\"name\":\"iOS\",\"targetPlatform\":\"ios\",\"emulator\":true},{\"id\":\"a\",\"name\":\"Duplicate\"},{\"id\":\"b\",\"name\":\"Android\",\"targetPlatform\":\"android-arm64\",\"emulator\":true},{\"id\":\"bad\",\"name\":\"Unsupported\",\"isSupported\":false}]")
+    assert rows.len() == 2
+    assert field(rows.at(0) ?? .Null, "supported_modes").len() == 1
+    assert field(rows.at(1) ?? .Null, "supported_modes").len() == 3
+    assert !string(machine_devices("[broken\n[]"), "error").is_empty()
+    assert !string(machine_devices("{}\n[]"), "error").is_empty()
+}
+
+test "catalog discovers nested manifests and plans a safe custom run without writing a launch file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("flimru-catalog")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/lib/src")?
+        std.sys.write_text("$root/pubspec.yaml", "dependencies: {flutter: {sdk: flutter}}\n")?
+        std.sys.write_text("$root/lib/dev.dart", "void main() {}\n")?
+        assert workspace("$root/lib/src") == root
+        let opts = put(parse("{\"flutter\":\"/bin/sh\",\"all\":true,\"favorites\":[{\"id\":\"alpha\",\"name\":\"Alpha\",\"platform\":\"ios\"}]}"), "project", .Str(root.clone()))
+        let targets = catalog(opts, false)
+        assert string(targets, "configuration_source") == "custom_only"
+        assert check_report(targets).contains("No lib/main.dart.")
+        let request = parse("{\"device\":\"alpha\",\"entry\":\"lib/dev.dart\",\"mode\":\"profile\",\"flavor\":\"qa\"}")
+        let run = plan(opts, targets, request)
+        assert field(run, "args") == parse("[\"run\",\"--device-id\",\"alpha\",\"--profile\",\"--target\",\"lib/dev.dart\",\"--flavor\",\"qa\"]")
+        assert !flag(run, "hot") && flag(run, "animation")
+        assert !string(plan(opts, targets, put(request, "entry", .Str("../dev.dart"))), "error").is_empty()
+        assert !string(plan(opts, targets, put(request, "flavor", .Str("--bad"))), "error").is_empty()
+        assert !string(plan(opts, targets, put(request, "config", .Str("Debug"))), "error").is_empty()
+        assert !std.sys.Fs.exists("$root/.vscode/launch.json")?
+        std.sys.write_text("$root/lib/main.dart", "")?
+        let defaults = catalog(opts, false)
+        assert string(defaults, "configuration_source") == "builtin"
+        assert field(defaults, "configurations").len() == 3
+        assert field(plan(opts, defaults, parse("{\"device\":\"alpha\"}")), "args") == parse("[\"run\",\"--device-id\",\"alpha\",\"--debug\",\"--target\",\"lib/main.dart\"]")
+        std.sys.Fs.make_dir_all("$root/lib/.git")?
+        assert workspace("$root/lib/src") == "$root/lib/src"
+    }
+}
+
+test "catalog scans fake SDK filters platforms handles test targets and preserves source indices" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("flimru-scan")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/.vscode")?
+        std.sys.Fs.make_dir_all("$root/web")?
+        std.sys.write_text("$root/web/index.html", "")?
+        let fake = "$root/fake-flutter"
+        std.sys.write_text(fake, "#!/bin/sh\n[ \"$*\" = 'devices --machine --device-timeout 5' ] || exit 4\nprintf '%s\\n' '[{\"id\":\"alpha\",\"name\":\"Phone\",\"targetPlatform\":\"ios\"},{\"id\":\"chrome\",\"name\":\"Chrome\",\"targetPlatform\":\"web-javascript\"}]'\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        std.sys.arg(mut chmod, "700")
+        std.sys.arg(mut chmod, fake)
+        let _ = std.sys.Process.run(chmod)?
+        let opts = put(put(parse("{}"), "project", .Str(root.clone())), "flutter", .Str(fake))
+        let path = "$root/.vscode/launch.json"
+        std.sys.write_text(path, "{\"configurations\":[{\"name\":\"bad\",\"type\":\"cpp\"},{\"name\":\"Same\",\"program\":\"test\"},{\"name\":\"Same\"},]}")?
+        let targets = catalog(opts, true)
+        assert field(targets, "discovery_error").is_null()
+        assert field(targets, "devices").len() == 2
+        assert number(targets, "incompatible_device_count") == 1
+        let rows = array(field(targets, "configurations"))
+        assert rows.len() == 3 && number(rows[2], "index") == 3
+        assert !field(rows[0], "diagnostics").is_null()
+        let bad = plan(opts, targets, parse(r#"{"device":"chrome","config_index":1}"#))
+        assert string(bad, "error") == "Cannot launch this configuration on the selected target. unsupported debugger type; type must be dart"
+        let duplicate = plan(opts, targets, parse("{\"device\":\"chrome\",\"config\":\"Same\"}"))
+        assert string(duplicate, "error").contains("ambiguous")
+        let tests = plan(opts, targets, parse("{\"device\":\"flutter-tester\",\"config_index\":2}"))
+        assert flag(tests, "test") && !flag(tests, "interactive") && !flag(tests, "hot")
+        assert field(tests, "args") == parse("[\"test\"]")
+        let all = catalog(put(opts, "show_incompatible", .Bool(true)), true)
+        assert field(all, "devices").len() == 3
+        let blocked = plan(opts, all, parse("{\"device\":\"alpha\",\"config_index\":3}"))
+        assert string(blocked, "error").contains("does not support iOS")
+        let full = catalog(put(opts, "all", .Bool(true)), false)
+        assert !string(full, "revision").is_empty()
+        assert field(targets, "revision").is_null()
+        std.sys.write_text(path, r#"{"configurations":[{"name":"new"}]}"#)?
+        let stale = plan(opts, full, parse(r#"{"device":"chrome","config_index":1}"#))
+        assert string(stale, "error").contains("Launch configurations changed")
+        std.sys.write_text(path, "{broken")?
+        assert string(catalog(opts, false), "error").contains("invalid JSONC")
+    }
+}
+
+test "catalog rejects ambiguous manifests and rechecks symlinks inside the workspace" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("flimru-pubspec")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        for text in [
+            "name: dart_app\n# dependencies: {flutter: {sdk: flutter}}",
+            "dependencies: {other: {sdk: flutter}}",
+            "dev_dependencies: {flutter: {sdk: flutter}}",
+            "dependencies: {flutter: {sdk: flutter}",
+            "dependencies: {flutter: {sdk: flutter}}\n---\nname: duplicate",
+            "dependencies: {flutter: {sdk: flutter}}\nother: &one [a, b]\nexpanded: [*one, *one]",
+        ] {
+            std.sys.write_text("$root/pubspec.yaml", text)?
+            assert !manifest_matches(root, false)
+        }
+        std.sys.Fs.make_dir_all("$root/project/lib")?
+        std.sys.write_text("$root/outside.dart", "")?
+        std.sys.Fs.symlink("$root/outside.dart", "$root/project/lib/main.dart")?
+        assert !inside_project("$root/project", "lib/main.dart")
+        std.sys.write_text("$root/project/--release.dart", "")?
+        assert string(custom_entry("$root/project", parse(r#"{"entry":"./--release.dart"}"#)), "error").contains("dash")
+    }
+}
+
+test "catalog pages by source index and keeps launch-only secrets out of target metadata" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("flimru-page")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/.vscode")?
+        let rows: Vec<std.json.Value> = []
+        for i in 0..55 {
+            let item = parse(r#"{"env":{"API_KEY":"secret-here"},"args":["--dart-define=ABC=private-here"]}"#)
+            rows.push(put(item,"name",.Str("Option $i")))
+        }
+        std.sys.write_text("$root/.vscode/launch.json", put(.Null,"configurations",list(rows)).encode())?
+        let opts = put(parse(r#"{"flutter":"/bin/sh"}"#), "project", .Str(root.clone()))
+        let first = catalog(opts, false)
+        assert number(first, "next_config_offset") == 50
+        assert !first.encode().contains("secret-here") && !first.encode().contains("private-here")
+        let page = catalog(put(opts,"config_offset",.from_u64(50)), false)
+        assert field(page, "next_config_offset").is_null()
+        let remaining = array(field(page, "configurations"))
+        assert remaining.len() == 5 && number(remaining[0], "index") == 51
+        std.sys.Fs.make_dir_all("$root/.fvm/flutter_sdk/bin")?
+        std.sys.write_text("$root/.fvmrc", "{}")?
+        std.sys.Fs.symlink("/bin/sh", "$root/.fvm/flutter_sdk/bin/flutter")?
+        let linked = sdk_for(put(.Null, "project", .Str(root.clone())))
+        assert string(linked, "flutter") == std.path.resolve("/bin/sh")?
+        assert field(linked,"flutter_prefix") == list([])
+    }
+}
+
+test "catalog retains warnings only after checking unsupported launch types and tools" {
+    provide { std.sys.Host } {
+        let v = launch_entries(r#"{"configurations":[
+           {"type":"java","bogus":true},
+           {"customTool":"x","bogus":true},
+           {"name":"Ok","zzz":true,"aaa":false}
+        ],"compounds":null}"#, "/project")
+        let warnings = array(field(v, "warnings"))
+        assert warnings.len() == 5
+        assert warnings[0].as_str() == .Some("Skipped Configuration 1: unsupported debugger type; type must be dart")
+        assert warnings[1].as_str() == .Some("Skipped Configuration 2: customTool is not supported; this configuration cannot be launched faithfully")
+        assert warnings[2].as_str() == .Some("Ok: unsupported field 'aaa' is ignored.")
+        assert warnings[4].as_str() == .Some("Compound launch configurations are not supported.")
+        let tmp = std.r#test.TempDir.with_prefix("flimru-missing-tasks")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        assert string(resolved_tasks(root, "bad"), "error").ends_with("(Missing)")
+        std.sys.Fs.make_dir_all("$root/.vscode/tasks.json")?
+        assert string(resolved_tasks(root, "bad"), "error").ends_with("(NotRegularFile)")
+    }
+}
+
+test "catalog retains implicit defaults privately and guards stale worktree and index selections" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("flimru-implicit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/.vscode")?
+        let path = "$root/.vscode/launch.json"
+        std.sys.write_text(path,r#"{"configurations":[{"name":"App"},{"name":"Twice"},{"name":"Twice"},{"name":"With secret","env":{"SECRET":"private-value"}}]}"#)?
+        let options = put(parse(r#"{"flutter":"/bin/sh","favorites":[{"id":"a","name":"Phone","platform":"ios"}],"all":true}"#),"project",.Str(root.clone()))
+        let public = catalog(options,false)
+        assert !public.encode().contains("private-value")
+        assert field(public,"_launch").is_null()
+        let viewer = put(options,"viewer",.from_u64(42))
+        let targets = catalog(viewer,false)
+        let default_run = parse(r#"{"device":"a","config_index":1,"expected_config":"App"}"#)
+        let result = plan(viewer,targets,default_run)
+        assert string(result,"configuration") == "App"
+        assert field(result,"args") == parse(r#"["run","--device-id","a"]"#)
+        assert flag(result,"hot") && flag(result,"interactive")
+        let mismatch = plan(viewer,targets,put(default_run,"expected_config",.Str("Other")))
+        assert string(mismatch,"error").contains("Launch configurations changed")
+        let missing = plan(viewer,targets,parse(r#"{"device":"a","config":"Not here","expected_flavor":""}"#))
+        assert string(missing,"error").contains("not found in this worktree")
+        let twice = plan(viewer,targets,parse(r#"{"device":"a","config":"Twice","expected_flavor":""}"#))
+        assert string(twice,"error").contains("ambiguous in this worktree")
+        std.sys.write_text(path,"{broken")?
+        let fallback = put(viewer,"_fallback",field(targets,"_launch"))
+        assert field(plan(fallback,targets,default_run),"args") == field(result,"args")
+        let client = put(options,"_fallback",field(targets,"_launch"))
+        assert string(plan(client,targets,default_run),"error").contains("invalid JSONC")
+    }
+}
+
+test "catalog preserves discovery process diagnostics and locations for invalid devices" {
+    let bad = discovery_result(.Code(5),"","  sdk failure\nretry\n")
+    assert string(bad,"error") == "Flutter device discovery exited with exit status: 5.\nsdk failure\nretry"
+    let invalid = discovery_result(.Code(0),"[oops\n[]","some details\n")
+    assert string(invalid,"error") == "Invalid Flutter device JSON: expected value at line 1 column 2\nsome details"
+    let missing = machine_devices(r#"[{"name":"Phone"}]"#)
+    assert string(missing,"error") == "Invalid Flutter device JSON: missing field `id` at line 1 column 17"
+    let duplicate = machine_devices(r#"[{"name":"One","id":"a","name":"Beta"}]"#)
+    assert string(duplicate,"error") == "Invalid Flutter device JSON: duplicate field `name` at line 1 column 30"
+    let platform = machine_devices(r#"[{"name":"One","id":"a","targetPlatform":null}]"#)
+    assert string(platform,"error").contains("invalid type: null, expected a string")
+    assert machine_devices("\u{feff}\u{feff}[]") == list([])
+}

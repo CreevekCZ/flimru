@@ -1,0 +1,242 @@
+namespace flimru
+
+priv fn example_viewer() -> Viewer {
+    let v = Viewer.new(parse("{}"))
+    v.update_catalog(parse(r#"{"workspace":"/demo/flutter","configuration_source":"launch_file","devices":[{"id":"a","name":"Alpha","discovered":true,"platform":"ios"},{"id":"b","name":"Beta","discovered":true,"platform":"macos"}],"configurations":[{"index":1,"name":"Demo debug","needs_device":true,"mode":"debug"},{"index":2,"name":"Demo release","needs_device":true,"mode":"release","unavailable_devices":["a"],"device_reasons":{"a":"debug mode only"}}]}"#))
+    v
+}
+
+priv fn example_console() -> Viewer {
+    let s = example_viewer()
+    let run = parse(r#"{"id":"owner-1","device":{"name":"Alpha"},"configuration":"Demo debug","state":"running"}"#)
+    s.sessions = [run.clone()]
+    s.open_console(run)
+    s.response(view_request("screen"),parse(r#"{"version":1,"text":"\u001b[31mERROR: Alpha\u001b[0m\r\nINFO: Beta\r\n","plain":"ERROR: Alpha\nINFO: Beta\n"}"#))
+    s
+}
+
+priv fn capture_viewer(s: Viewer) -> str {
+    let app = tui.TestApp.new<u8>(s.width.to_u16(),s.height.to_u16())
+    let _ = app.rt.render_with_canvas(0,{ mut v => v.canvas("flimru") },{ _,_,mut g => s.draw(mut g) })
+    app.rt.capture_text()
+}
+
+priv fn resolve_destinations(mut s: Viewer) {
+    let queued = std.mem.take(mut s.pending)
+    assert queued.len() == 1
+    assert string(queued[0],"action") == "destinations"
+    let trees = field(s.catalog,"worktrees")
+    s.route_destinations(queued[0],if trees.is_array() { trees } else { list([]) })
+}
+
+test "Devices, Configs, worktree destination and quit confirmation stay usable at supported sizes" {
+    for pair in [(34u64,12u64),(80u64,24u64),(120u64,40u64)] {
+        let s = example_viewer()
+        let (w,h) = pair
+        s.width = w
+        s.height = h
+        assert capture_viewer(s).contains("Alpha")
+        s.key(terminal.KEY_ENTER,0)
+        assert s.page == "Configuration"
+        assert capture_viewer(s).contains("Demo debug")
+        assert s.rows.len() == 1
+        s.key('u',0)
+        assert s.rows.len() == 2
+        s.key(terminal.KEY_DOWN,0)
+        s.key(terminal.KEY_ENTER,0)
+        assert s.modal == "details"
+        assert s.detail.contains("debug mode only")
+        assert s.pending.is_empty()
+        s.key(terminal.KEY_ESCAPE,0)
+        s.key(terminal.KEY_UP,0)
+        s.catalog = put(s.catalog,"worktrees",parse(r#"[{"name":"main","selector":"t1","workspace":"/demo/flutter"},{"name":"feature","selector":"t2","workspace":"/feature/flutter"}]"#))
+        s.key(terminal.KEY_ENTER,0)
+        resolve_destinations(mut s)
+        assert s.page == "Run in worktree"
+        s.key(terminal.KEY_DOWN,0)
+        s.key(terminal.KEY_ENTER,0)
+        assert s.pending.len() == 1
+        assert string(s.pending[0],"worktree") == "t2"
+        assert string(s.pending[0],"config") == "Demo debug"
+        s.key('q',terminal.MOD_CTRL)
+        assert capture_viewer(s).contains("Quit Flimru?")
+        s.key('n',0)
+        assert !s.exiting
+        s.key('t',terminal.MOD_CTRL)
+        assert s.exiting && !s.quit
+    }
+}
+
+test "Multi-device and filter state keep stable device IDs" {
+    let s = example_viewer()
+    s.key('m',0)
+    s.key(' ',0)
+    s.key('/',0)
+    s.paste("Beta")
+    s.key(terminal.KEY_ENTER,0)
+    assert s.rows.len() == 1
+    s.key(' ',0)
+    assert s.chosen == ["a","b"]
+    s.key(terminal.KEY_ENTER,0)
+    s.key(terminal.KEY_ENTER,0)
+    resolve_destinations(mut s)
+    assert s.pending.len() == 1
+    assert field(s.pending[0],"devices") == parse(r#"["a","b"]"#)
+}
+
+test "Editor consumes paste and builds a custom app launch" {
+    let s = example_viewer()
+    s.key(terminal.KEY_ENTER,0)
+    s.key('o',0)
+    s.key('u',terminal.MOD_CTRL)
+    s.paste("lib/staging.dart")
+    s.key(terminal.KEY_TAB,0)
+    s.key(terminal.KEY_LEFT,0)
+    s.key(terminal.KEY_TAB,0)
+    s.paste("staging")
+    s.key(terminal.KEY_ENTER,0)
+    resolve_destinations(mut s)
+    assert string(s.pending[0],"entry") == "lib/staging.dart"
+    assert string(s.pending[0],"mode") == "release"
+    assert string(s.pending[0],"flavor") == "staging"
+    assert field(s.pending[0],"config_index").is_null()
+}
+
+test "Console, review and toolbar isolate process input and retain Unicode" {
+    let s = example_console()
+    assert capture_viewer(s).contains("ERROR: Alpha")
+    s.key(terminal.KEY_TAB,0)
+    assert string(s.pending[0],"text") == "\t"
+    s.pending.clear()
+    s.key('g',terminal.MOD_CTRL)
+    s.paste("No forwarding")
+    s.key('r',0)
+    s.key(terminal.KEY_ESCAPE,0)
+    s.key('s',terminal.MOD_CTRL)
+    s.paste("a")
+    s.key(terminal.KEY_ENTER,0)
+    assert s.matches.len() == 3
+    s.key('f',0)
+    assert s.severity_name() == "Errors"
+    assert s.matches.len() == 2
+    assert !capture_viewer(s).contains("INFO: Beta")
+    s.key(terminal.KEY_ESCAPE,0)
+    assert s.pending.is_empty()
+    s.paste("π界")
+    assert string(s.pending[0],"text") == "π界"
+    s.key('q',0)
+    assert string(s.pending[1],"control") == "stop"
+}
+
+test "Mouse press, selection and click-only copy follow visible cells" {
+    let v = example_viewer()
+    v.mouse(terminal.MOUSE_PRESS,0,4,4)
+    assert string(v.pending[0],"action") == "favorite"
+    let s = example_console()
+    s.mouse(terminal.MOUSE_PRESS,0,1,4)
+    s.mouse(terminal.MOUSE_RELEASE,0,1,4)
+    assert s.copy.is_empty()
+    s.mouse(terminal.MOUSE_PRESS,0,1,4)
+    s.mouse(terminal.MOUSE_DRAG,0,5,4)
+    s.mouse(terminal.MOUSE_RELEASE,0,5,4)
+    assert s.copy == "ERROR"
+    s.key(terminal.KEY_ESCAPE,0)
+    assert s.pending.is_empty()
+}
+
+test "Prefix detection preserves application severity over logcat priority" {
+    assert view_severity("I/flutter: [orders] SEVERE: failure") == 1
+    assert view_severity("flutter: [warning] low battery") == 2
+    assert view_severity("no error: irrelevant") == 0
+}
+
+test "Exports never replace existing files or dangling symlinks, and cancel before creation" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("flimru-export")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cancel = std.sync.Atomic.new(true)
+        let job = ViewExport { workspace: root.clone(), destination: "$root/flimru-logs/output.txt", text: "ready\n" }
+        assert string(write_export(job,cancel),"error").contains("cancelled")
+        assert !std.sys.Fs.exists("$root/flimru-logs")?
+        cancel.store(false,.Release)
+        assert string(write_export(job,cancel),"error").is_empty()
+        job.text = "replacement\n"
+        assert string(write_export(job,cancel),"error").contains("must not exist")
+        assert std.sys.Fs.read_text(job.destination)? == "ready\n"
+        job.destination = "$root/missing.txt"
+        std.os.symlink("$root/never-create.txt",job.destination)?
+        assert string(write_export(job,cancel),"error").contains("must not exist")
+        assert !std.sys.Fs.exists("$root/never-create.txt")?
+    }
+}
+
+test "Export keeps the frozen source, blocks rejected paths and keeps the filename readable" {
+    let v = example_console()
+    v.clock = 1234
+    v.capture()
+    v.session = put(v.session,"outcome",.Str("finished"))
+    v.clock = 3456
+    v.open_export()
+    assert v.path.contains("flimru-1234-Alpha-Demo-debug-")
+    assert string(v.source,"outcome").is_empty()
+    v.paste("bad\nname")
+    let e = ViewExports.new()
+    v.submit_export(e)
+    assert !v.saving && v.detail.starts_with("Input rejected")
+    v.key('u',terminal.MOD_CTRL)
+    v.paste("chosen.txt")
+    v.submit_export(e)
+    assert v.saving
+    v.paste("second")
+    assert v.path == "chosen.txt"
+    if e.requests.try_recv() is .Ok(job) {
+        assert job.destination == "/demo/flutter/chosen.txt"
+        assert job.text.contains("Captured: 1234 UTC Unix seconds")
+        assert !job.text.contains("Outcome:")
+        assert job.text.ends_with("ERROR: Alpha\nINFO: Beta\n")
+    } else { assert false }
+    e.close()
+    ViewExports.release(move e)
+    v.explain("Latest operation outcome","Saved console log to /a/long/absolute/directory/with/many/segments/for/a/deep/path/explicit-retained-log.txt (128 bytes).")
+    assert capture_viewer(v).contains("explicit-retained-log.txt")
+}
+
+
+test "case expansions and overlapping matches point to original UTF-8 bytes" {
+    let v = example_console()
+    v.plain = "İKé banana\n"
+    v.query = "i̇k"
+    v.capture()
+    assert v.matches.len() == 1
+    assert v.matches[0] == (0u64,0u64,5u64)
+    assert capture_viewer(v).contains("İKé")
+    v.query = "é"
+    v.search()
+    assert v.matches[0] == (0u64,5u64,7u64)
+    v.query = "ana"
+    v.search()
+    assert v.matches.len() == 2
+    assert v.matches[1] == (0u64,11u64,14u64)
+}
+
+test "global console navigation works in review and picker, saved logs isolate input" {
+    let v = example_console()
+    let second = put(v.sessions[0],"id",.Str("owner-2"))
+    v.sessions.push(second)
+    v.goto("Devices")
+    v.key('b', terminal.MOD_CTRL)
+    assert v.id == "owner-2"
+    v.capture()
+    v.key('f', terminal.MOD_CTRL)
+    assert v.id == "owner-1" && !v.review
+    v.key(terminal.KEY_F1,0)
+    assert v.pending.is_empty()
+    v.key(terminal.KEY_DELETE,0)
+    assert string(v.pending[0],"text") == "\x1b[3~"
+    v.pending.clear()
+    v.goto("Saved runs")
+    v.key('x', terminal.MOD_CTRL)
+    assert v.pending.is_empty()
+    assert v.page == "Saved runs"
+}

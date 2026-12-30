@@ -1,0 +1,291 @@
+namespace flimru
+
+priv fn device_item(id: str, name: str, platform: str, discovered: bool, debug_only: bool) -> std.json.Value {
+    let d = std.json.object()
+    d.push("id", .Str(id.clone()))
+    d.push("name", .Str(name.clone()))
+    d.push("platform", .Str(platform.clone()))
+    d.push("discovered", .Bool(discovered))
+    d.push("supported_modes", if debug_only { list([.Str("debug")]) } else { list([.Str("debug"), .Str("profile"), .Str("release")]) })
+    d.finish()
+}
+
+// Empty and malformed machine output must not become a successful empty scan.
+priv fn device_diagnostic(raw: str, offset: u64, reason: str) -> std.json.Value {
+    let line: u64 = 1
+    let column: u64 = 1
+    for i in 0..std.num.min(raw.len(),offset) {
+        if raw.byte(i) == 10 { line += 1; column = 1 }
+        else { column += 1 }
+    }
+    problem("Invalid Flutter device JSON: $reason at line $line column $column")
+}
+
+// Revisit only the failing item with a cursor. DOM values have no offsets.
+// Count original source bytes, including formatting and escaped strings.
+priv fn device_location(raw: str, row: u64, item: u64, duplicate: bool) -> u64 {
+    let cursor = std.json.Cursor.new(raw)
+    for i in 0..=row {
+        let .Some(child) = cursor.next_elem() ?? .None else { return 0 }
+        if i != row { continue }
+        let end = cursor.offset()
+        if item == std.u64.MAX { return end.saturating_sub(1) }
+        let bytes = child.raw() ?? return 0
+        let begin = end.saturating_sub(bytes.len)
+        let fields = child
+        for j in 0..=item {
+            let .Some(member) = fields.next_field() ?? .None else { return 0 }
+            if j != item { continue }
+            let at = begin + fields.offset()
+            if !duplicate { return at.saturating_sub(1) }
+            let value = member.value.raw() ?? return 0
+            let pos = at.saturating_sub(value.len)
+            while pos > begin && raw.byte(pos-1) != 34 { pos -= 1 }
+            return pos.saturating_sub(1)
+        }
+    }
+    0
+}
+
+priv fn device_fields(raw: str, row: std.json.Value, index: u64) -> std.json.Value {
+    let .Object { keys, values } = row else { return problem("Invalid Flutter device JSON: expected a device object.") }
+    let names: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let value = values[i]
+        let text = key == "id" || key == "name" || key == "targetPlatform"
+        if !text && key != "emulator" && key != "isSupported" { continue }
+        if names.contains(key) {
+            return device_diagnostic(raw,device_location(raw,index,i,true),"duplicate field `$key`")
+        }
+        names.push(key.clone())
+        if text && value.is_str() { continue }
+        if !text && (value.is_null() || value.is_bool()) { continue }
+        let expected = if text { "a string" } else { "a boolean" }
+        let kind = if value.is_null() { "null" } else if value.is_bool() { "boolean `${value.encode()}`" }
+            else if value.is_number() { "integer `${value.encode()}`" } else if value.is_str() { "string" }
+            else if value.is_array() { "sequence" } else { "map" }
+        return device_diagnostic(raw,device_location(raw,index,i,false),"invalid type: $kind, expected $expected")
+    }
+    for key in ["id","name"] {
+        if !names.contains(key) {
+            return device_diagnostic(raw,device_location(raw,index,std.u64.MAX,false),"missing field `$key`")
+        }
+    }
+    .Null
+}
+
+pub fn machine_devices(raw: str) -> std.json.Value {
+    let payload = ""
+    let found = false
+    let start: u64 = 0
+    while start+3 <= raw.len() && raw[start..raw.len()].starts_with("\u{feff}") { start += 3 }
+    for line in raw[start..raw.len()].lines() {
+        let s = line.trim()
+        if found {
+            payload.push("\n")
+            payload.push(line)
+        } else if s.starts_with("{") {
+            return problem("Flutter returned a JSON object; expected a device array from `flutter devices --machine`.")
+        } else if s.starts_with("[") && !s.starts_with("[!]") && !s.starts_with("[✓]") && !s.starts_with("[✗]") && !s.starts_with("[X]") && !s.starts_with("[x]") {
+            payload.push(s)
+            found = true
+        }
+    }
+    if !found { return problem("Flutter returned no device JSON array. Check that the configured Flutter executable supports `devices --machine`.") }
+    let data = std.json.Value.parse(payload) catch {
+        std.json.Bad { at, expected, .. } => {
+            let reason = if expected == "end of input" { "trailing characters" } else { "expected value" }
+            return device_diagnostic(payload,at,reason)
+        },
+    }
+    if !data.is_array() { return problem("Invalid Flutter device JSON: expected an array of devices.") }
+    let seen: Set<str> = Set.new()
+    let results: Vec<std.json.Value> = []
+    for i in 0..data.len() {
+        let .Some(row) = data.at_view(i) else { continue }
+        let issue = device_fields(payload,row,i)
+        if !issue.is_null() { return issue }
+        let supported = field(row, "isSupported")
+        let platform = field(row, "targetPlatform")
+        if supported is .Bool(false) { continue }
+        let id = string(row, "id")
+        if id.trim().is_empty() { return problem("Flutter device JSON contains an empty device ID.") }
+        if !seen.insert(id.clone()) { continue }
+        let p = platform.as_str() ?? ""
+        let debug_only = (p == "ios" && flag(row, "emulator")) || p == "android-x86"
+        results.push(device_item(id, string(row, "name"), p, true, debug_only))
+    }
+    list(results)
+}
+
+priv fn discovery_suffix(text: str) -> str {
+    let s = text.trim()
+    if s.is_empty() { return "" }
+    let result = "\n"
+    let count: u64 = 0
+    for ch in s.chars() {
+        std.text.push_char(mut result,ch)
+        count += 1
+        if count == 2000 { break }
+    }
+    result
+}
+
+pub fn discovery_result(status: std.sys.Exit, raw: str, stderr: str) -> std.json.Value {
+    if !(status is .Code(0)) {
+        let cause = match status {
+            .Code(code) => "exit status: $code",
+            .Signal(signal) => "signal: $signal",
+            .Unknown => "unknown exit status",
+        }
+        let detail = discovery_suffix(if stderr.is_empty() { raw } else { stderr })
+        return problem("Flutter device discovery exited with $cause.$detail")
+    }
+    let devices = machine_devices(raw)
+    if devices.is_array() { return devices }
+    let error = string(devices,"error")
+    let detail = discovery_suffix(stderr)
+    problem("$error$detail")
+}
+
+pub fn scan_devices(sdk: std.json.Value, root: str) -> std.json.Value needs { std.sys.Process } {
+    let cmd = std.sys.command(string(sdk, "flutter"))
+    std.sys.in_dir(mut cmd, root)
+    for prefix in array(field(sdk, "flutter_prefix")) { std.sys.arg(mut cmd, prefix.as_str() ?? "") }
+    for arg in ["devices", "--machine", "--device-timeout", "5"] { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, 25000000000)
+    let result = std.sys.run_bytes(cmd, 1048576) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { return problem("Flutter device discovery timed out after 25 seconds.") }
+            return problem("Could not start Flutter device discovery.")
+        },
+    }
+    if result.timed_out { return problem("Flutter device discovery timed out after 25 seconds.") }
+    if result.truncated || result.stdout.len() + result.stderr.len() > 1048576 {
+        return problem("Flutter device output exceeded the 1 MiB limit.")
+    }
+    let .Ok(raw) = try std.text.from_utf8(result.stdout) else { return problem("Flutter device output is not UTF-8.") }
+    discovery_result(result.status,raw,std.text.from_utf8_lossy(result.stderr))
+}
+
+priv fn pinned_device(id: str) -> std.json.Value {
+    let (name, platform) = match id {
+        "web-server" => ("Web server", "web"),
+        "chrome" => ("Chrome", "web-javascript"),
+        "edge" => ("Edge", "web-javascript"),
+        "macos" => ("macOS", "darwin"),
+        "linux" => ("Linux", "linux"),
+        "windows" => ("Windows", "windows"),
+        _ => (id.clone(), "custom"),
+    }
+    device_item(id, name, platform, false, false)
+}
+
+priv fn merge_devices(scan: std.json.Value, opts: std.json.Value, entries: Vec<std.json.Value>, helper: bool) -> Vec<std.json.Value> {
+    let by_id: Map<str, std.json.Value> = Map.new()
+    let favorites: Set<str> = Set.new()
+    for d in array(scan) { by_id.insert(string(d, "id"), d.clone()) }
+    for d in array(field(opts, "favorites")) {
+        let id = string(d, "id")
+        if id.is_empty() { continue }
+        if !favorites.insert(id.clone()) || by_id.contains(id) { continue }
+        by_id.insert(id.clone(), device_item(id, string(d, "name"), string(d, "platform"), false, false))
+    }
+    let pins: Vec<str> = []
+    if helper && std.os.macos() && std.os.host_arch_raw() is .Some(.Aarch64) {
+        pins.push("mac-designed-for-ipad")
+    }
+    for entry in entries {
+        if entry.is_str() { continue }
+        if !string(entry, "error").is_empty() { continue }
+        let id = string(entry, "deviceId")
+        if !id.is_empty() { pins.push(id) }
+        if !needs_device(entry) { pins.push("flutter-tester") }
+    }
+    for id in pins {
+        if !by_id.contains(id) { by_id.insert(id.clone(), pinned_device(id)) }
+    }
+    let result: Vec<std.json.Value> = []
+    for id in by_id.keys_view() {
+        let d = by_id.get(id) ?? .Null
+        let actual = if id == "flutter-tester" {
+            device_item(id, "Flutter tests (no device)", "tester", flag(d, "discovered"), false)
+        } else if id == "mac-designed-for-ipad" {
+            device_item(id, "My Mac (Designed for iPad)", "ios", flag(d, "discovered"), false)
+        } else { d }
+        result.push(actual)
+    }
+    result.sort_by { (a: std.json.Value, b: std.json.Value) -> std.Ordering =>
+        let ai = string(a, "id")
+        let bi = string(b, "id")
+        let af = favorites.contains(ai)
+        let bf = favorites.contains(bi)
+        let an = string(a, "name")
+        let bn = string(b, "name")
+        let al = std.text.lower(an)
+        let bl = std.text.lower(bn)
+        if af != bf {
+            if af { .Less } else { .Greater }
+        } else if al != bl { al.cmp(bl) }
+        else if an != bn { an.cmp(bn) }
+        else { ai.cmp(bi) }
+    }
+    result
+}
+
+priv fn platform_for(d: std.json.Value) -> str {
+    let id = string(d, "id")
+    if id == "mac-designed-for-ipad" { return "iOS" }
+    if id == "flutter-tester" { return "" }
+    let parts = string(d, "platform").split("-")
+    match parts.get_cloned(0) ?? "" {
+        "android" => "Android",
+        "ios" => "iOS",
+        "web" => "web",
+        "macos" | "darwin" => "macOS",
+        "linux" => "Linux",
+        "windows" => "Windows",
+        _ => match id {
+            "chrome" | "edge" | "web-server" => "web",
+            "macos" => "macOS",
+            "linux" => "Linux",
+            "windows" => "Windows",
+            _ => "",
+        },
+    }
+}
+
+// '*' indicates an unfamiliar project layout, which must stay runnable.
+priv fn project_platforms(root: str, cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = cwd.clone()
+    loop {
+        let result: Vec<str> = []
+        let known = false
+        for platform in ["Android", "iOS", "macOS", "web", "Windows", "Linux"] {
+            let path = std.path.join(dir, std.text.ascii_lower_str(platform))
+            if !file_kind(path, .Dir) { continue }
+            known = true
+            if platform == "web" && !file_kind("$path/index.html", .File) { continue }
+            if platform == "Windows" && !file_kind("$path/CMakeLists.txt", .File) { continue }
+            result.push(platform.clone())
+        }
+        if known || dir == root || !dir.starts_with("$root/") || file_kind("$dir/pubspec.yaml", .File) || !path_absent("$dir/.git") {
+            if (!result.contains("Android") || !result.contains("iOS")) && manifest_matches(dir, true) {
+                result.push("Android")
+                result.push("iOS")
+                known = true
+            }
+            if !known { result.push("*") }
+            return result
+        }
+        let next = std.path.parent(dir) ?? ""
+        if next.is_empty() || next == dir { return ["*"] }
+        dir = next
+    }
+}
+
+priv fn platform_blocked(platforms: Vec<str>, d: std.json.Value) -> bool {
+    let p = platform_for(d)
+    !p.is_empty() && !platforms.contains("*") && !platforms.contains(p)
+}

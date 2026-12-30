@@ -1,0 +1,463 @@
+namespace flimru
+
+// Keyboard shortcuts, pointer targets and the Actions list share these transitions.
+pub struct ViewerCommand { label: str, action: str }
+
+priv fn add_command(mut rows: Vec<ViewerCommand>, label: str, action: str) {
+    rows.push(ViewerCommand { label: label.clone(), action: action.clone() })
+}
+
+pub fn Viewer.commands(s: Viewer, menu: bool) -> Vec<ViewerCommand> {
+    let a: Vec<ViewerCommand> = []
+    let multi = if s.multi { "on" } else { "off" }
+    if s.page == "Devices" {
+        add_command(mut a, if menu { "Choose device" } else { "Next" }, "next")
+        add_command(mut a, if menu { "Multi-device: $multi" } else { "Multi: $multi" }, "multi")
+        add_command(mut a, if menu { "Refresh devices" } else { "Refresh" }, "refresh")
+        add_command(mut a, if menu { "Reload configs" } else { "Configs" }, "reload")
+        if menu {
+            add_command(mut a,"Toggle favorite","favorite")
+            if s.multi { add_command(mut a,"Check device","check") }
+            add_command(mut a,"Configuration diagnostics","diagnostics")
+        }
+        if s.incompatible || number(s.catalog,"incompatible_device_count") > 0 {
+            add_command(mut a,if s.incompatible { "Hide incompatible devices" } else { "Show incompatible devices" },"toggle")
+        }
+        if s.sessions.len() == 1 && string(s.sessions[0],"state") == "ended" { add_command(mut a,"Last console","last") }
+    } else if s.page == "Configuration" || s.page == "Diagnostics" {
+        let empty = field(s.catalog,"configurations").len() == 0
+        if s.fence { add_command(mut a,"Reloading…","explain") }
+        else if empty && !s.chosen.is_empty() { add_command(mut a,if menu { "Custom run" } else { "Custom" },"custom") }
+        else if s.rows.is_empty() || s.config_required { add_command(mut a,"Select a row","explain") }
+        else if s.chosen.is_empty() || !s.reason(s.row()).is_empty() { add_command(mut a,"Why blocked?","explain") }
+        else { add_command(mut a,if s.trees().len()>1 { "Worktree" } else { "Run" },"next") }
+        if !empty && !s.chosen.is_empty() { add_command(mut a, if menu { "Custom run" } else { "Custom" },"custom") }
+        add_command(mut a,if s.unavailable { "Hide unavailable" } else { "Show unavailable" },"toggle")
+        add_command(mut a,"Back","back")
+        add_command(mut a,if menu { "Reload configs" } else { "Reload" },"reload")
+        if menu { add_command(mut a,"Configuration details","explain") }
+    } else if s.is_tree() {
+        add_command(mut a, if s.page == "Switch catalog" { "Use worktree" } else { "Run" },"next")
+        add_command(mut a,"Details","explain")
+        add_command(mut a,"Refresh","refresh")
+        add_command(mut a,"Back","back")
+    } else if s.is_console() {
+        if s.live() { add_command(mut a,if menu { "Stop session" } else { "Stop" },"stop") }
+        else { add_command(mut a,if menu { "Close ended session" } else { "Close" },"close") }
+        add_command(mut a,if !menu && s.width < 76 { "Add" } else { "Add session" },"add")
+        if s.live() {
+            add_command(mut a,if menu { "Toggle animations" } else { "Speed ${string(s.session,"animation_state").replace("Animations: ","")}" },"toggle-animations")
+            add_command(mut a,if menu { "Reconnect animation control" } else { "Reconnect" },"reconnect-animations")
+            if menu {
+                add_command(mut a,"Hot reload","reload-run")
+                add_command(mut a,"Hot restart","restart")
+                add_command(mut a,"Flutter help","help-run")
+                add_command(mut a,"Open DevTools","devtools")
+            }
+        }
+        if menu {
+            add_command(mut a,"Export retained console log","export")
+            if s.review {
+                add_command(mut a,"Edit console query","search")
+                add_command(mut a,"Next console match","match-next")
+                add_command(mut a,"Previous console match","match-prev")
+                s.add_severities(mut a)
+                add_command(mut a,"Refresh snapshot","recapture")
+                add_command(mut a,"Snapshot source details","source")
+                add_command(mut a,"Resume live console","resume")
+            } else {
+                add_command(mut a,"Oldest output","home")
+                add_command(mut a,"Follow output","end")
+                add_command(mut a,"Search console","search")
+                add_command(mut a,"Select text","select")
+            }
+            add_command(mut a,"Back to devices","devices")
+        }
+    } else { add_command(mut a,"Back","back") }
+    if !menu {
+        add_command(mut a, if s.width < 76 { "Menu" } else { "Actions" }, "menu")
+        add_command(mut a,"Help","help")
+        add_command(mut a,"Quit","quit")
+        return a
+    }
+    if !s.is_console() {
+        add_command(mut a,"Filter list","filter")
+        if !s.trees().is_empty() { add_command(mut a,"Switch catalog","catalog") }
+    }
+    if !s.last_op.is_empty() { add_command(mut a,"Operation details","operation") }
+    add_command(mut a,"Saved runs","history")
+    if !s.sessions.is_empty() {
+        add_command(mut a,"Reload all eligible (${s.eligible("reload")})","reload-all")
+        add_command(mut a,"Restart all eligible (${s.eligible("restart")})","restart-all")
+        add_command(mut a,"Stop all sessions","stop-all")
+        if !s.is_console() { add_command(mut a,"Add session","add") }
+        for i in 0..s.sessions.len() { add_command(mut a,s.tab_label(i),"tab-$i") }
+    }
+    add_command(mut a,"Detach terminal","detach")
+    add_command(mut a,"Help","help")
+    add_command(mut a,"Quit launcher","quit")
+    a
+}
+
+priv fn Viewer.add_severities(s: Viewer, mut a: Vec<ViewerCommand>) {
+    if !s.review { return }
+    add_command(mut a,"Console severity: All","sev-0")
+    add_command(mut a,"Console severity: Errors","sev-1")
+    add_command(mut a,"Console severity: Warnings","sev-2")
+    add_command(mut a,"Console severity: Errors + warnings","sev-3")
+}
+
+pub fn Viewer.tab_label(s: Viewer, i: u64) -> str {
+    if i >= s.sessions.len() { return "" }
+    let run = s.sessions[i]
+    let name = string(field(run,"device"),"name")
+    let marker = if string(run,"state") == "ended" { "○" } else { "●" }
+    let variant = if string(run,"flavor").is_empty() { string(run,"configuration") } else { string(run,"flavor") }
+    let available = s.width / std.num.max(1,s.sessions.len())
+    if available < 8 { return "${i+1}$marker" }
+    let label = "${i+1}$marker $name · $variant"
+    if std.text.char_count(label) + 3 <= available { label } else { "${i+1}$marker $name" }
+}
+
+pub fn Viewer.pick_tab(mut s: Viewer, i: u64) {
+    if i < s.sessions.len() {
+        let run = s.sessions[i].clone()
+        s.open_console(run)
+    }
+}
+
+pub fn Viewer.navigate(mut s: Viewer, backwards: bool) {
+    let n = s.sessions.len()
+    if n == 0 { return }
+    let i: u64 = 0
+    for j in 0..n { if string(s.sessions[j],"id") == s.id { i = j } }
+    if !s.is_console() && !backwards { s.pick_tab(i); return }
+    s.pick_tab(if backwards { (i+n-1)%n } else { (i+1)%n })
+}
+
+priv fn Viewer.toggle_device(mut s: Viewer) {
+    let row = s.row()
+    let id = string(row,"id")
+    if id.is_empty() { return }
+    if s.chosen.contains(id) {
+        s.chosen = s.chosen.filter { item => item != id }
+    } else if field(row,"platform_compatible").as_bool() == .Some(false) {
+        s.report("Incompatible device · ${string(row,"platform_reason")}")
+        return
+    } else if s.chosen.len() < 8 {
+        s.chosen.push(id)
+    } else { s.status = "Select at most 8 devices per batch."; return }
+    s.status = "${s.chosen.len()} devices selected · Space checks · Enter chooses configuration."
+}
+
+pub fn Viewer.mode_name(s: Viewer) -> str {
+    match s.mode { 1 => "profile", 2 => "release", _ => "debug" }
+}
+
+priv fn Viewer.custom_request(s: Viewer, req: std.json.Value) -> std.json.Value {
+    let launch = put(put(req,"entry",.Str(s.entry.clone())),"mode",.Str(s.mode_name()))
+    if !s.flavor.is_empty() { launch = put(launch,"flavor",.Str(s.flavor.clone())) }
+    launch
+}
+
+priv fn Viewer.launch(mut s: Viewer, tree: std.json.Value) {
+    if s.chosen.is_empty() { s.report("Choose a device."); return }
+    if s.custom && !s.error.is_empty() { s.report("Repair the launch file and reload."); return }
+    let req = s.routed("start")
+    let same = tree.is_null() || string(tree,"workspace") == string(s.catalog,"workspace")
+    if !tree.is_null() {
+        if string(tree,"selector").is_empty() { s.report("Worktree unavailable. Refresh worktrees."); return }
+        req = put(req,"worktree",field(tree,"selector"))
+        req = put(req,"listed_root",field(tree,"root"))
+    }
+    req = put(req,"device",.Str(s.chosen[0].clone()))
+    if same {
+        req = put(req,"cached_devices",field(s.catalog,"devices"))
+        req = put(req,"expected_revision",field(s.catalog,"revision"))
+        if !s.error.is_empty() { req = put(req,"_last_good",s.catalog) }
+    }
+    if s.chosen.len() > 1 {
+        let ids: Vec<std.json.Value> = []
+        for id in s.chosen { ids.push(.Str(id.clone())) }
+        req = put(req,"devices",list(ids))
+    }
+    if s.custom {
+        req = s.custom_request(req)
+    } else if same {
+        req = put(req,"config_index",field(s.config,"index"))
+        req = put(req,"expected_config",field(s.config,"name"))
+    } else {
+        req = put(req,"config",field(s.config,"name"))
+        req = put(req,"expected_flavor",.Str(string(s.config,"flavor")))
+    }
+    s.queue(move req)
+}
+
+priv fn Viewer.choose(mut s: Viewer) {
+    let row = s.row()
+    if s.page == "Devices" {
+        if s.multi {
+            if s.chosen.is_empty() { s.status = "Check at least one device with Space or the checkbox first."; return }
+        } else {
+            if row.is_null() { s.report("Select a target"); return }
+            if field(row,"platform_compatible").as_bool() == .Some(false) {
+                s.report("Incompatible device · ${string(row,"platform_reason")}")
+                return
+            }
+            s.chosen = [string(row,"id")]
+        }
+        if row.is_null() { return }
+        s.selected_device = string(row,"id")
+        if string(s.catalog,"configuration_source") != "launch_file" { s.unavailable = true }
+        s.goto("Configuration")
+        if s.ready == 0 && !s.unavailable { s.unavailable = true; s.rebuild(false) }
+        return
+    }
+    if s.page == "Saved runs" {
+        if !row.is_null() { s.queue(put(put(put(s.routed("history"),"id",field(row,"id")),"cursor",.from_u64(0)),"limit",.from_u64(65536))) }
+        return
+    }
+    if s.is_tree() {
+        if row.is_null() { return }
+        if !string(row,"unavailable").is_empty() { s.action("explain"); return }
+        if string(row,"selector").is_empty() { s.report("Worktree unavailable. Refresh worktrees."); return }
+        if s.page == "Switch catalog" {
+            if !string(row,"workspace").is_empty() && field(row,"workspace") == field(s.catalog,"workspace") {
+                s.action("back")
+                return
+            }
+            s.current_tree = string(row,"selector")
+            s.chosen.clear()
+            s.catalog = .Null
+            // Read the new checkout's remembered selections as a fresh catalog.
+            s.init = true
+            s.fence = false
+            s.error = ""
+            s.goto("Devices")
+            s.reload(.Devices)
+            s.report("Choose a device for this worktree.")
+        } else { s.launch(row) }
+        return
+    }
+    if s.page == "Diagnostics" || (s.page == "Configuration" && s.chosen.is_empty()) {
+        if row.is_null() || s.config_required { s.status = "Select a configuration first." }
+        else { s.action("explain") }
+        return
+    }
+    if s.page != "Configuration" || s.fence { return }
+    if s.modal == "custom" {
+        if s.entry_rejected || s.flavor_rejected || s.width < 34 || s.height < 12 { return }
+        if !s.error.is_empty() { s.detail = "Repair the launch file and reload."; return }
+        s.detail = ""
+    } else {
+        s.custom = false
+        if field(s.catalog,"configurations").len() == 0 && !s.chosen.is_empty() {
+            s.action("custom")
+            return
+        }
+        if s.config_required || row.is_null() { s.report("Select a configuration first."); return }
+        if !s.reason(row).is_empty() { s.action("explain"); return }
+        s.config = row.clone()
+    }
+    s.queue(view_request("destinations"))
+}
+
+// A worktree may have been added or replaced while the picker was open.
+pub fn Viewer.destinations(mut s: Viewer, req: std.json.Value) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let trees = tree_list(s.opts)
+    if s.modal == "custom" && trees.is_array() && trees.len() > 1 {
+        // Check the source checkout before opening the picker. Dispatch checks the destination again.
+        let opts = put(s.opts,"project",field(s.catalog,"workspace"))
+        let launch = field(s.catalog,"launch_file")
+        if !string(opts,"launch").is_empty() && !string(launch,"path").is_empty() {
+            opts = put(opts,"launch",field(launch,"path"))
+        }
+        let custom = s.custom_request(view_request("start"))
+        for id in s.chosen {
+            let checked = plan(opts,s.catalog,put(custom,"device",.Str(id.clone())))
+            if !string(checked,"error").is_empty() { s.detail = string(checked,"error"); return }
+        }
+    }
+    s.route_destinations(req,trees)
+}
+
+pub fn Viewer.route_destinations(mut s: Viewer, req: std.json.Value, trees: std.json.Value) {
+    let switching = flag(req,"switch")
+    let fresh = if trees.is_array() { trees.clone() } else { list([]) }
+    s.catalog = put(s.catalog,"worktrees",fresh)
+    if !trees.is_array() || switching || s.is_tree() || trees.len()>1 {
+        if s.is_tree() { s.rebuild(true) }
+        else {
+            s.goto(if switching { "Switch catalog" } else { "Run in worktree" })
+            s.selected = 0
+            for i in 0..s.rows.len() {
+                if field(s.rows[i],"workspace") == field(s.catalog,"workspace") { s.selected = i; break }
+            }
+        }
+        s.status = string(trees,"error")
+        return
+    }
+    if trees.len() == 1 { s.launch(trees.at(0) ?? .Null) }
+    else { s.launch(.Null) }
+}
+
+pub fn Viewer.action(mut s: Viewer, action: str) {
+    let row = s.row()
+    let id = s.id.clone()
+    if action.starts_with("tab-") { s.pick_tab(std.num.parse_u64(action[4..action.len()]) ?? 0); return }
+    if action.starts_with("sev-") { s.severity = std.num.parse_u64(action[4..action.len()]) ?? 0; s.search(); return }
+    match action {
+        "menu" => {
+            s.menu_over_details = s.modal == "details" && s.message != "Help · Flimru"
+            s.filtering = false
+            s.clear_selection()
+            s.menu = 0
+            s.modal = "actions"
+        },
+        "detach" => s.exiting = true,
+        "quit" => {
+            if s.modal == "actions" { s.modal = if s.menu_over_details { "details" } else { "" } }
+            s.confirm_over = s.modal.clone()
+            s.modal = "quit"
+        },
+        "help" => s.explain("Help · Flimru","↑↓ / j k  Navigate    Enter  Choose    Esc  Back\n/  Filter   f  Favorite    m  Multi-device    Space  Check\nr  Refresh    c  Reload configs    u  Show unavailable\nd  Diagnostics    o  Custom run    w  Switch catalog\nH  Saved runs    l  Last console    Ctrl+n  Add session\nCtrl+b/f  Switch console    Ctrl+d  Devices    Ctrl+w  Close ended\nr/R  Reload/restart    h  Flutter help    v  DevTools\nCtrl+s  Search    Ctrl+e  Select    Ctrl+a  Animations\nq/Esc  Stop    Ctrl+x  Stop all    Ctrl+t  Detach\nCtrl+p  Actions    Ctrl+g  Focus actions    Ctrl+q  Quit"),
+        "next" => s.choose(),
+        "back" => {
+            if s.page == "Devices" { s.action("quit") }
+            else if s.page == "Saved run" { s.goto("Saved runs"); s.selected = std.num.min(s.saved_index,s.rows.len().saturating_sub(1)) }
+            else if s.page == "Saved runs" || s.is_tree() {
+                let dest = if s.page == "Run in worktree" { "Configuration" } else { s.parent.clone() }
+                s.goto(dest)
+                if s.is_console() {
+                    s.review = s.parent_review
+                    s.editing = s.parent_editing
+                    s.scroll = s.parent_scroll
+                } else {
+                    s.filter_active = s.parent_filtered
+                    s.filter = s.parent_filter.clone()
+                    if !s.filter.is_empty() { s.rebuild(false) }
+                    s.selected = std.num.min(s.parent_selected,s.rows.len().saturating_sub(1))
+                    s.config_required = s.parent_required
+                }
+            }
+            else if s.is_console() && s.live() { s.control(id,"stop") }
+            else { s.goto("Devices") }
+        },
+        "devices" => s.goto("Devices"),
+        "add" => {
+            s.chosen.clear()
+            s.goto("Devices")
+            s.status = "Add session · Choose a device."
+        },
+        "filter" => { s.filter_active = true; s.filtering = true; s.insert_at = s.filter.len() },
+        "multi" => {
+            s.multi = !s.multi
+            s.chosen.clear()
+            s.status = if s.multi { "Multi-device mode · Space checks devices · Enter chooses configuration." }
+                else { "Single-device mode · Enter chooses configuration." }
+        },
+        "check" => { if s.multi { s.toggle_device() } },
+        "favorite" => { if !row.is_null() { s.queue(put(view_request("favorite"),"device",row)) } },
+        "toggle" => {
+            if s.page == "Devices" {
+                s.incompatible = !s.incompatible
+                s.rebuild(true)
+                s.status = if s.incompatible { "Showing incompatible devices for inspection. Press u to hide them." }
+                    else { "Incompatible devices hidden. Press u to show them." }
+            } else {
+                s.unavailable = !s.unavailable
+                s.config_required = false
+                // Flipping visibility changes no rows when all entries run.
+                // Avoid rebuilding a large catalog ahead of a queued Enter.
+                if s.blocked > 0 { s.rebuild(false) }
+                s.selected = 0
+            }
+        },
+        "refresh" => { if s.is_tree() { s.queue(view_request("destinations")) } else { s.reload(.Devices) } },
+        "reload" => s.reload(.Manual),
+        "diagnostics" => {
+            if !s.multi { s.chosen.clear() }
+            s.unavailable = true
+            s.goto(if s.chosen.is_empty() { "Diagnostics" } else { "Configuration" })
+            s.selected = 0
+            s.status = "Configuration diagnostics · i explains · u hides unavailable."
+        },
+        "history" => s.queue(s.routed("history")),
+        "catalog" => {
+            if !s.is_tree() {
+                s.parent = s.page.clone()
+                s.queue(put(view_request("destinations"),"switch",.Bool(true)))
+            }
+        },
+        "custom" => {
+            if s.page != "Configuration" || s.chosen.is_empty() {
+                s.report("Choose a device before opening a custom run.")
+                return
+            }
+            s.toolbar = false
+            s.filtering = false
+            s.modal = "custom"
+            s.custom = true
+            s.custom_field = 0
+            s.entry = "lib/main.dart"
+            s.entry_cursor = s.entry.len()
+            s.entry_rejected = false
+            s.flavor = ""
+            s.flavor_cursor = 0
+            s.flavor_rejected = false
+            s.mode = 0
+            s.detail = ""
+            s.insert_at = s.entry.len()
+        },
+        "explain" => {
+            if s.is_tree() { s.explain("Worktree details","${string(row,"name")}\n${string(row,"root")}\n${string(row,"unavailable")}") }
+            else { s.show_diagnostics() }
+        },
+        "last" => {
+            if s.sessions.len() == 1 && string(s.sessions[0],"state") == "ended" { s.pick_tab(0) }
+        },
+        "close" => {
+            if s.live() { s.report("Session is running. Stop it first.") }
+            else if !id.is_empty() { s.queue(put(view_request("close"),"id",.Str(id))) }
+        },
+        "previous" => s.navigate(true),
+        "forward" => s.navigate(false),
+        "stop" | "restart" | "toggle-animations" | "reconnect-animations" | "devtools" => s.control(id,action),
+        "reload-run" => s.control(id,"reload"),
+        "help-run" => s.control(id,"help"),
+        "stop-all" => {
+            let ids: Vec<str> = []
+            for run in s.sessions { if string(run,"state") != "ended" { ids.push(string(run,"id")) } }
+            for run_id in ids { s.control(run_id,"stop") }
+        },
+        "reload-all" | "restart-all" => s.queue(view_request(action)),
+        "home" => { s.clear_selection(); s.terminal.scroll(.Top) },
+        "end" => { s.clear_selection(); s.terminal.scroll(.Bottom) },
+        "search" => {
+            if !s.is_console() { s.report("Select a console to search."); return }
+            s.toolbar = false
+            s.modal = ""
+            if !s.review { s.query = ""; s.severity = 0; s.capture() }
+            s.editing = true
+            s.insert_at = s.query.len()
+        },
+        "resume" => { s.review = false; s.editing = false; s.report("Resumed live console") },
+        "source" => s.explain("Frozen source details","${string(s.session,"configuration")}\n${string(s.session,"workspace")}\n${s.snapshot.len()} rows · ${s.plain.len()} bytes"),
+        "operation" => { let msg = s.last_op.clone(); s.explain("Latest operation outcome",msg) },
+        "recapture" => s.queue(put(view_request("recapture"),"id",.Str(id))),
+        "match-next" | "match-prev" => {
+            let n = s.matches.len()
+            if n > 0 { s.found = if action == "match-next" { (s.found+1)%n } else { (s.found+n-1)%n }; s.show_match() }
+        },
+        "select" => {
+            s.toolbar = false
+            s.clear_selection()
+            if !s.is_console() || s.review || s.width < 34 || s.height < 12 || s.columns()*s.body() > 65536 { return }
+            s.selecting = true
+            let p = s.point(0,0)
+            s.mark(p,false)
+        },
+        "export" => s.open_export(),
+        _ => {}
+    }
+}

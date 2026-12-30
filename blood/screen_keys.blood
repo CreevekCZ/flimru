@@ -1,0 +1,187 @@
+namespace flimru
+
+// Match src/shortcuts.rs. Modified Ctrl chords are never aliases for
+// launcher actions. The global quit chord is the sole contains-Ctrl rule.
+pub fn shortcut(code: u32, mods: u8) -> str {
+    if mods != terminal.MOD_CTRL { return "" }
+    match code {
+        103 => "focus", 112 => "menu", 101 => "select", 115 => "search",
+        97 => "toggle-animations", 98 => "previous", 102 => "forward",
+        100 => "devices", 120 => "stop-all", 110 => "add", 119 => "close",
+        _ => ""
+    }
+}
+
+priv fn child_key(code: u32, mods: u8) -> str {
+    if code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0 { return "" }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let out = if code == terminal.KEY_TAB { "\t" }
+        else if code == terminal.KEY_ENTER { "\r" }
+        else if code == terminal.KEY_BACKSPACE { "\x7f" }
+        else if code == terminal.KEY_UP { "\x1b[A" }
+        else if code == terminal.KEY_DOWN { "\x1b[B" }
+        else if code == terminal.KEY_RIGHT { "\x1b[C" }
+        else if code == terminal.KEY_LEFT { "\x1b[D" }
+        else if code == terminal.KEY_DELETE { "\x1b[3~" }
+        else if code == terminal.KEY_ESCAPE || (code >= terminal.KEY_INSERT && code <= terminal.KEY_KP_BEGIN) { "" }
+        else if ctrl && code < 128 {
+            let b = std.text.Builder.new()
+            let _ = b.push_scalar(code & 31)
+            b.finish()
+        } else { view_scalar(code) }
+    if !out.is_empty() && (mods & terminal.MOD_ALT) != 0 { "\x1b$out" } else { out.clone() }
+}
+
+priv fn Viewer.review_key(mut s: Viewer, code: u32, text: str, mods: u8) {
+    let plain = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0
+    if code == terminal.KEY_ESCAPE {
+        if s.editing { s.editing = false } else { s.action("resume") }
+        return
+    }
+    if s.editing {
+        if code == terminal.KEY_ENTER { s.editing = false }
+        else if mods == terminal.MOD_CTRL && code == 'u' { s.edit(code,"",true) }
+        else if plain && (code == terminal.KEY_BACKSPACE || (!text.is_empty() && (code < terminal.KEY_INSERT || code > terminal.KEY_KP_BEGIN))) {
+            s.insert_at = s.query.len()
+            s.edit(code,text,false)
+        }
+        return
+    }
+    if !plain { return }
+    let bottom = s.filtered.len().saturating_sub(s.body())
+    if text == "/" { s.action("search") }
+    else if text == "n" { s.action("match-next") }
+    else if text == "N" { s.action("match-prev") }
+    else if text == "f" { s.severity = (s.severity+1)%4; s.search() }
+    else if text == "r" { s.action("recapture") }
+    else if text == "i" { s.action("source") }
+    else if code == terminal.KEY_LEFT { s.left = s.left.saturating_sub(1) }
+    else if code == terminal.KEY_RIGHT { s.left = std.num.min(s.max_left,s.left+1) }
+    else if code == terminal.KEY_HOME { s.left = 0; s.scroll = 0 }
+    else if code == terminal.KEY_END { s.scroll = bottom }
+    else if code == terminal.KEY_UP { s.scroll = s.scroll.saturating_sub(1) }
+    else if code == terminal.KEY_DOWN { s.scroll = std.num.min(bottom,s.scroll+1) }
+    else if code == terminal.KEY_PAGE_UP { s.scroll = s.scroll.saturating_sub(s.body()) }
+    else if code == terminal.KEY_PAGE_DOWN { s.scroll = std.num.min(bottom,s.scroll+s.body()) }
+}
+
+priv fn Viewer.console_key(mut s: Viewer, code: u32, mods: u8) {
+    if code == terminal.KEY_HOME { s.action("home"); return }
+    if code == terminal.KEY_END { s.action("end"); return }
+    if code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN {
+        let amount = s.body().to_i64()
+        s.terminal.scroll(.Delta(if code == terminal.KEY_PAGE_UP { amount } else { -amount }))
+        return
+    }
+    if s.page == "Last console" {
+        if code == terminal.KEY_UP || code == 'k' { s.terminal.scroll(.Delta(1)) }
+        else if code == terminal.KEY_DOWN || code == 'j' { s.terminal.scroll(.Delta(-1)) }
+        else { s.action("back") }
+        return
+    }
+    if code == terminal.KEY_ESCAPE || code == 'q' {
+        if !s.live() || (mods & terminal.MOD_ALT) == 0 { s.action("back"); return }
+    }
+    if s.live() { s.send(child_key(code,mods)) }
+}
+
+priv fn Viewer.selection_key(mut s: Viewer, code: u32, mods: u8) -> bool {
+    if s.selecting {
+        if code == terminal.KEY_ENTER {
+            s.take_copy()
+            s.selecting = true
+            return true
+        }
+        if code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT || code == terminal.KEY_UP
+            || code == terminal.KEY_DOWN || code == terminal.KEY_HOME || code == terminal.KEY_END {
+            s.step_cursor(code,(mods & terminal.MOD_SHIFT) != 0)
+            return true
+        }
+    }
+    if s.dragging || s.terminal.selection().is_some() {
+        s.clear_selection()
+        return code == terminal.KEY_ESCAPE
+    }
+    false
+}
+
+pub fn Viewer.key(mut s: Viewer, code: u32, mods: u8) {
+    if code >= terminal.KEY_F1 && code < terminal.KEY_F1+35 { return }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let shift = (mods & terminal.MOD_SHIFT) != 0
+    let text = if ctrl || (mods & terminal.MOD_ALT) != 0 { "" } else { view_scalar(code) }
+    if mods == terminal.MOD_CTRL && code == 't' { s.action("detach"); return }
+    if s.modal == "quit" { s.modal_key(code,text,mods); return }
+    if ctrl && code == 'q' { s.action("quit"); return }
+    if s.page == "Saved run" || s.page == "Saved runs" { s.history_key(code); return }
+    if s.is_tree() && s.modal.is_empty() { s.worktree_key(code,text,mods); return }
+    let key = shortcut(code,mods)
+    let source = s.modal == "details" && s.message == "Frozen source details"
+    if !s.modal.is_empty() && !source { s.modal_key(code,text,mods); return }
+    if !s.review && s.selection_key(code,mods) { return }
+    if key == "menu" { s.action("menu"); return }
+    if key == "select" && !s.review {
+        if s.is_console() && s.width >= 34 && s.height >= 12 { s.action("select") }
+        return
+    }
+    if key == "focus" {
+        if s.toolbar { s.toolbar = false } else { s.focus_top(false) }
+        return
+    }
+    if s.toolbar {
+        s.toolbar_key(code,text,mods)
+        if key.is_empty() { return }
+    } else if code == terminal.KEY_TAB && s.page != "Console" { s.focus_top(shift); return }
+    if key == "search" || key == "previous" || key == "forward" || key == "devices" || key == "add" {
+        s.action(key)
+        return
+    }
+    if key == "close" {
+        if s.is_console() { s.action(key) } else { s.report("Select an ended session tab to close it.") }
+        return
+    }
+    if source { s.modal_key(code,text,mods); return }
+    if s.review { s.review_key(code,text,mods); return }
+    if key == "stop-all" { s.action(key); return }
+    if key == "toggle-animations" {
+        if s.page == "Console" { s.action(key) }
+        return
+    }
+    if ctrl && code == 'c' && s.page != "Console" { s.action("quit"); return }
+    if s.is_console() { s.console_key(code,mods); return }
+    if s.filtering { s.filter_key(code,text,mods); return }
+    s.picker_key(code,text,mods)
+}
+
+
+// The toolkit maps both LF and CR to Enter, and both BS and DEL to Backspace.
+// Crossterm in raw mode preserves LF and BS as Ctrl+J and Ctrl+H. Read the
+// decoder's original byte span only for these ambiguities. A bracketed paste
+// or a synthesized terminal report must never become a control key.
+pub fn step_input(mut rt: tui.Runtime<u8>, now: u64, mut events: Vec<terminal.Event>) {
+    rt.compact_rx()
+    let raw = rt.keys
+    rt.step_bytes("",now,mut events)
+    let needs_span = for event in events {
+        if event is .Key { code,mods:_,kind:_,key:_,us_key:_ } && (code == terminal.KEY_BACKSPACE || code == terminal.KEY_ENTER) {
+            break true
+        }
+    } else { false }
+    if !needs_span { return }
+    let bytes = rt.rx.view_of()
+    for i in 0..events.len() {
+        let ev = terminal.decode(mut raw,bytes,now)
+        if ev != events[i] { break }
+        let .Key { code,mods,kind,key:_,us_key:_ } = ev else { continue }
+        if code != terminal.KEY_BACKSPACE && code != terminal.KEY_ENTER { continue }
+        let span = raw.cursor.last_span
+        let off = span.off.to_u64()
+        let end = off+span.len.to_u64()
+        if end > bytes.len() || (span.len != 1 && !(span.len == 2 && bytes[off] == 27)) { continue }
+        let byte = bytes[end-1]
+        if byte == 8 || byte == 10 {
+            let letter: u32 = if byte == 8 { 'h' } else { 'j' }
+            events[i] = .Key { code:letter, mods:mods|terminal.MOD_CTRL, kind, key:letter, us_key:.None }
+        }
+    }
+}

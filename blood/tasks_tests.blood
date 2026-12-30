@@ -1,0 +1,87 @@
+namespace flimru
+
+test "tasks reject reachable cycles duplicate labels and unsupported settings" {
+    provide { std.sys.Host } {
+        let data = parse(r#"{"version":"2.0.0","tasks":[{"label":"A","dependsOn":"B"},{"label":"B","dependsOn":"A"},{"label":"dup"},{"label":"dup"},{"label":"watch","type":"shell","command":"echo secret","isBackground":true},{"label":"ok","type":"process","command":"/bin/true"}]}"#)
+        for label in ["A", "B", "dup", "watch", "missing", r"${defaultBuildTask}"] {
+            let error = try compile_tasks(data, "/tmp", label)
+            assert error.is_err()
+            if error is .Err(e) { assert !e.reason.contains("secret") }
+        }
+        let .Ok(tasks) = try compile_tasks(data, "/tmp", "ok") else {
+            assert false
+            return
+        }
+        assert tasks.len() == 1
+        let cycle = try compile_tasks(data, "/tmp", "A")
+        if cycle is .Err(err) { assert err.reason.contains("dependency cycle") }
+    }
+}
+
+test "tasks distinguish shell interpolation from literal quoting and process arguments" {
+    provide { std.sys.Host } {
+        assert task_word(.Str(r"$NAME"), "/a")? == r"$NAME"
+        assert task_word(.Str("two words"), "/a")? == "'two words'"
+        assert task_word(.Str(r"${workspaceFolder}"), "/a")? == "'/a'"
+        assert task_word(parse(r#"{"value":"$NAME","quoting":"strong"}"#), "/a")? == r"'$NAME'"
+        assert task_word(parse(r#"{"value":"$NAME","quoting":"weak"}"#), "/a")? == "\"$$NAME\""
+        assert task_word(parse(r#"{"value":"a b","quoting":"escape"}"#), "/a")? == "\\a\\ \\b"
+        let cmd = task_command(parse(r#"{"type":"process","command":"./x","args":["a b","$NAME"],"options":{"cwd":"a b"}}"#), "/root")?
+        assert string(cmd, "executable") == "/root/a b/./x"
+        assert field(cmd, "args") == parse(r#"["a b","$NAME"]"#)
+    }
+}
+
+test "task preparation isolates launch credentials and reads the private plan only once" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("flimru-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/.vscode")?
+        std.sys.write_text("$root/.vscode/tasks.json", r#"{"version":"2.0.0","tasks":[{"label":"prepare","type":"process","command":"/bin/true","options":{"env":{"COLOR":"blue"}}},{"label":"build","group":{"kind":"build","isDefault":true},"dependsOn":["prepare","prepare"]}]}"#)?
+        let req = parse(r#"{"task":"${defaultBuildTask}","args":["--dart-define=ABC=secret"],"executable":"/bin/true","env":{"SECRET":"secret"}}"#)
+        let wrapped = prepare_tasks(put(req, "workspace", .Str(root.clone())), "/bin/false")
+        let path = string(wrapped, "task_file")
+        assert !path.is_empty()
+        assert field(wrapped, "env") == parse("{}")
+        assert !field(wrapped, "args").encode().contains("secret")
+        assert field(wrapped, "original_env") == field(req, "env")
+        assert field(wrapped, "task_values") == parse("[\"blue\"]")
+        let payload = take_task_plan(path)
+        assert !std.sys.Fs.exists(path)?
+        assert take_task_plan(path).is_null()
+        assert field(payload, "tasks").len() == 2
+        assert field(payload, "args") == field(req, "args")
+        assert field(payload, "env") == field(req, "env")
+    }
+}
+
+test "tasks run shared setup once, respect sequence, run branches in parallel and stop on failure" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("flimru-prelaunch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/task dir")?
+        let data = jsonc(r#"{"version":"2.0.0","tasks":[
+            {"label":"once","type":"shell","command":"echo setup >> started"},
+            {"label":"left","type":"shell","options":{"cwd":"task dir"},
+             "command":"i=0; while [ ! -f marker ]; do i=$((i+1)); [ $i -le 50 ] || exit 9; sleep 0.02; done"},
+            {"label":"right","type":"process","command":"/usr/bin/touch","args":["marker"],"options":{"cwd":"task dir"}},
+            {"label":"parallel","dependsOn":["left","right"]},
+            {"label":"verify","type":"shell","command":"test -f 'task dir/marker' && echo $VALUE > result","options":{"env":{"VALUE":"setup complete"}}},
+            {"label":"build","dependsOrder":"sequence","dependsOn":["once","parallel","verify","once"]},
+            {"label":"must fail","type":"shell","command":"exit 7"},
+            {"label":"blocked","dependsOn":"must fail","type":"shell","command":"touch wrong"},
+        ]}"#)
+        let tasks = compile_tasks(data, root, "build")?
+        assert tasks.len() == 6
+        let status = execute_tasks(array(tasks))
+        assert status.is_empty()
+        assert std.sys.Fs.read_text("$root/started")? == "setup\n"
+        assert std.sys.Fs.read_text("$root/result")? == "setup complete\n"
+        let bad = compile_tasks(data, root, "blocked")?
+        let err = execute_tasks(array(bad))
+        assert err.contains("'must fail' failed")
+        assert !std.sys.Fs.exists("$root/wrong")?
+    }
+}

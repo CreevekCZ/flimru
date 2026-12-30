@@ -1,0 +1,183 @@
+namespace flimru
+
+pub fn view_scalar(code: u32) -> str {
+    if code < 32 || code > 0x10ffff || code == 127 { return "" }
+    let b = std.text.Builder.new()
+    let _ = b.push_scalar(code)
+    b.finish()
+}
+
+pub fn view_nav(cur: u64, count: u64, code: u32, page: u64) -> u64 {
+    let last = count.saturating_sub(1)
+    if code == terminal.KEY_HOME { return 0 }
+    if code == terminal.KEY_END { return last }
+    if code == terminal.KEY_PAGE_UP { return cur.saturating_sub(page) }
+    if code == terminal.KEY_PAGE_DOWN { return std.num.min(last,cur+page) }
+    if code == terminal.KEY_UP || code == terminal.KEY_LEFT || code == 'k' { return cur.saturating_sub(1) }
+    if code == terminal.KEY_DOWN || code == terminal.KEY_RIGHT || code == 'j' { return std.num.min(last,cur+1) }
+    std.num.min(cur,last)
+}
+
+pub fn Viewer.edit(mut s: Viewer, code: u32, typed: str, clear: bool) {
+    let path = s.modal == "export"
+    let custom = s.modal == "custom"
+    if (path && (s.export_focus != 0 || s.saving)) || (custom && s.custom_field == 1) { return }
+    if (custom || path) && typed.len() > 4096 {
+        if custom {
+            if s.custom_field == 0 { s.entry_rejected = true } else { s.flavor_rejected = true }
+        }
+        s.detail = "Input rejected. Use up to 4096 bytes without controls."
+        return
+    }
+    // The terminal represents Delete and function keys with private-use Unicode codes.
+    // Only a paste (code 0) may contribute such scalars to a literal value.
+    let text = if clear || (code >= terminal.KEY_INSERT && code <= terminal.KEY_KP_BEGIN) { "" } else { typed.clone() }
+    let value = if path { s.path.clone() }
+        else if custom { if s.custom_field == 0 { s.entry.clone() } else { s.flavor.clone() } }
+        else if s.review { s.query.clone() } else { s.filter.clone() }
+    let pos = value.floor_char_boundary(std.num.min(value.len(),s.insert_at))
+    let prev = value.floor_char_boundary(pos.saturating_sub(1))
+    let next = if pos < value.len() { pos + std.text.scalar_len(value.byte(pos)) } else { value.len() }
+    let a = pos
+    let b = pos
+    if clear { a = 0; b = value.len() }
+    else if code == terminal.KEY_LEFT { s.insert_at = prev; return }
+    else if code == terminal.KEY_RIGHT { s.insert_at = next; return }
+    else if code == terminal.KEY_HOME { s.insert_at = 0; return }
+    else if code == terminal.KEY_END { s.insert_at = value.len(); return }
+    else if code == terminal.KEY_BACKSPACE { a = prev }
+    else if code == terminal.KEY_DELETE { b = next }
+    else if text.is_empty() { return }
+    // At a path boundary a no-op deletion cannot acknowledge a rejected paste.
+    if path && !clear && a == b && text.is_empty() { return }
+    if custom || path {
+        let rejected = false
+        for c in text.chars() { if c < 32 || (c >= 127 && c <= 159) { rejected = true } }
+        rejected = rejected || value.len() - (b-a) + text.len() > 4096
+        if custom {
+            if s.custom_field == 0 { s.entry_rejected = rejected } else { s.flavor_rejected = rejected }
+        }
+        if rejected { s.detail = "Input rejected. Use up to 4096 bytes without controls."; return }
+    }
+    let insert = text.clone()
+    if !custom && !path && !text.is_empty() {
+        insert = ""
+        let count = std.text.char_count(value) - std.text.char_count(value[a..b])
+        for c in text.chars() {
+            if count >= 512 { s.status = "Query limited to 512 characters"; break }
+            if c < 32 || (c >= 127 && c <= 159) { continue }
+            std.text.push_char(mut insert,c)
+            count += 1
+        }
+    }
+    let input = "${value[0..a]}$insert${value[b..value.len()]}"
+    s.insert_at = a+insert.len()
+    s.detail = ""
+    if path { s.path = input }
+    else if custom { if s.custom_field == 0 { s.entry = input } else { s.flavor = input } }
+    else if s.review { s.query = input; s.search() }
+    else { s.filter = input; s.rebuild(false) }
+}
+
+pub fn Viewer.paste(mut s: Viewer, text: str) {
+    if s.modal == "custom" || s.modal == "export" { s.edit(0,text,false); return }
+    if !s.modal.is_empty() { return }
+    s.clear_selection()
+    if s.toolbar { return }
+    if s.filtering { s.filter_paste(text) }
+    else if s.review && s.editing { s.edit(0,text,false) }
+    else if !s.review && s.is_console() { s.send(text) }
+}
+
+pub fn Viewer.menu_height(s: Viewer) -> u64 { std.num.max(1,s.height.saturating_sub(5)) }
+pub fn Viewer.menu_first(s: Viewer) -> u64 { (s.menu+1).saturating_sub(s.menu_height()) }
+
+pub fn Viewer.activate_menu(mut s: Viewer) {
+    let rows = s.commands(true)
+    if s.menu >= rows.len() { return }
+    s.modal = ""
+    s.toolbar = false
+    s.action(rows[s.menu].action)
+}
+
+pub fn Viewer.custom_focus(mut s: Viewer, i: u64) {
+    if s.custom_field == 0 { s.entry_cursor = s.insert_at }
+    if s.custom_field == 2 { s.flavor_cursor = s.insert_at }
+    s.custom_field = i
+    s.insert_at = if i == 0 { s.entry_cursor } else { s.flavor_cursor }
+    s.detail = ""
+}
+
+pub fn Viewer.modal_key(mut s: Viewer, code: u32, text: str, mods: u8) {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let shift = (mods & terminal.MOD_SHIFT) != 0
+    let enter = code == terminal.KEY_ENTER
+    let esc = code == terminal.KEY_ESCAPE
+    if s.modal == "quit" {
+        if (enter && mods == 0) || code == 'y' || code == 'Y' { s.quit = true; s.exiting = true }
+        else if esc || enter || code == 'n' || code == 'N' { s.modal = s.confirm_over.clone() }
+    } else if s.modal == "actions" {
+        let n = s.commands(true).len()
+        if esc || (mods == terminal.MOD_CTRL && code == 'p') {
+            s.modal = if s.menu_over_details { "details" } else { "" }
+        } else if enter || code == ' ' {
+            if s.menu < n { s.activate_menu() } else { s.modal = "" }
+        } else if code == terminal.KEY_TAB {
+            if n > 0 { s.menu = if shift { (s.menu+n-1)%n } else { (s.menu+1)%n } }
+        } else if code == terminal.KEY_UP || code == terminal.KEY_DOWN || code == 'j' || code == 'k' ||
+            code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN || code == terminal.KEY_HOME || code == terminal.KEY_END {
+            s.menu = view_nav(s.menu,n,code,s.menu_height())
+        } else {
+            // Rust redispatches unbound keys after dismissing Actions. Covered console input
+            // remains isolated, except for explicit navigation and the review's read bindings.
+            s.modal = if s.menu_over_details { "details" } else { "" }
+            let binding = shortcut(code,mods)
+            let reading = s.review && !s.editing && !s.menu_over_details && (text == "n" || text == "N" ||
+                text == "f" || text == "r" || text == "i" || text == "/")
+            if (s.review || s.menu_over_details) && binding.is_empty() && !reading { return }
+            s.key(code,mods)
+        }
+    } else if s.modal == "custom" {
+        if esc { s.modal = ""; s.custom = false; return }
+        if s.width < 34 || s.height < 12 { return }
+        s.detail = ""
+        if enter && mods == 0 { s.action("next") }
+        else if code == terminal.KEY_TAB || code == terminal.KEY_DOWN || code == terminal.KEY_UP {
+            let delta: u64 = if (shift && code == terminal.KEY_TAB) || code == terminal.KEY_UP { 2 } else { 1 }
+            s.custom_focus((s.custom_field+delta)%3)
+        } else if s.custom_field == 1 {
+            if code == terminal.KEY_LEFT { s.mode = (s.mode+2)%3 }
+            if code == terminal.KEY_RIGHT || code == ' ' { s.mode = (s.mode+1)%3 }
+        } else { s.edit(code,text,mods == terminal.MOD_CTRL && code == 'u') }
+    } else if s.modal == "export" {
+        if esc || (enter && s.export_focus == 2) { s.modal = "" }
+        else if code == terminal.KEY_TAB { s.export_focus = (s.export_focus + if shift { 2u64 } else { 1u64 }) % 3 }
+        else if enter {
+            if s.export_ready() { s.queue(view_request("export")) }
+        } else if ctrl && code == 'u' { s.edit(code,"",true) }
+        else if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0 { s.edit(code,text,false) }
+    } else {
+        let help = s.message == "Help · Flimru"
+        let diagnostics = s.message == "Configuration Diagnostics"
+        let tree = s.message == "Worktree details"
+        let report = s.message.ends_with("delivery report")
+        if !diagnostics && !tree && !report && mods == terminal.MOD_CTRL && code == 'p' {
+            s.action("menu")
+            return
+        }
+        if help || esc { s.modal = ""; return }
+        if diagnostics && mods == terminal.MOD_ALT && (code == 'c' || code == 'r') {
+            // A terminal can combine Esc immediately followed by a reload key into one Alt chord.
+            s.modal = ""
+            s.action("reload")
+            return
+        }
+        if !diagnostics && !tree && !report && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 { return }
+        if enter || (!report && code == 'i') || (diagnostics && code == 'q') { s.modal = ""; return }
+        let line = code == terminal.KEY_HOME || code == terminal.KEY_UP || code == terminal.KEY_DOWN
+        let page = code == terminal.KEY_END || code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN
+        if line || (page && !diagnostics && !tree) {
+            s.dialog_top = view_nav(s.dialog_top,s.dialog_lines().len().saturating_sub(s.menu_height())+1,code,s.menu_height())
+        }
+    }
+}

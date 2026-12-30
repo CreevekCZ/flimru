@@ -1,0 +1,251 @@
+namespace flimru
+
+// Only tasks reachable from the selected label participate in validation.
+// The compiled graph is in dependency order. A shared node gets one slot.
+priv struct TaskError {
+    priv reason: str,
+}
+
+priv fn task_label(text: str) -> str {
+    let output = ""
+    let count: u64 = 0
+    for ch in text.chars() {
+        let c: u32 = ch
+        if c < 32 || (c >= 127 && c <= 159) { continue }
+        std.text.push_char(mut output, ch)
+        count += 1
+        if count == 200 { break }
+    }
+    output
+}
+
+priv fn task_fields(obj: std.json.Value, allowed: Vec<str>, scope: str) fails { TaskError } {
+    let .Object { keys, .. } = obj else { fail TaskError { reason: "$scope must be an object" } }
+    for i in 0..keys.len() {
+        if !allowed.contains(keys[i]) {
+            let name = task_label(keys[i])
+            fail TaskError { reason: "Unsupported $scope field '$name'" }
+        }
+    }
+}
+
+priv fn task_expand(v: std.json.Value, root: str, message: str) -> str needs { std.sys.Env } fails { TaskError } {
+    let .Str(raw) = v else { fail TaskError { reason: message.clone() } }
+    let expanded = expand_vars(raw, root)
+    let .Str(text) = expanded else { fail TaskError { reason: string(expanded, "error") } }
+    text.clone()
+}
+
+priv fn needs_quotes(text: str) -> bool {
+    let active: u32 = 0
+    let escaped = false
+    for ch in text.chars() {
+        let c: u32 = ch
+        if escaped { escaped = false }
+        else if active != 0 && c == active { active = 0 }
+        else if active != 39 {
+            if c == 92 { escaped = true }
+            else if active == 0 && (c == 39 || c == 34) { active = c }
+            else if active == 0 && std.text.is_whitespace(ch) { return true }
+        }
+    }
+    text.is_empty() || active != 0 || escaped
+}
+
+priv fn task_word(word: std.json.Value, root: str) -> str needs { std.sys.Env } fails { TaskError } {
+    let raw = ""
+    let quoting = ""
+    if word is .Str(text) {
+        raw = text.clone()
+    } else {
+        task_fields(word, ["value", "quoting"], "quoted value")?
+        raw = field(word, "value").as_str() ?? fail TaskError { reason: "Quoted value must have a string value" }
+        quoting = field(word, "quoting").as_str() ?? fail TaskError { reason: "Quoted value must have string quoting" }
+        if quoting.is_empty() { fail TaskError { reason: "quoting must be strong, weak, or escape" } }
+    }
+    let substitution = raw.contains(r"${")
+    let value = task_expand(.Str(raw.clone()), root, "Invalid shell word")?
+    if quoting.is_empty() && !substitution && !needs_quotes(value) { return value }
+    if quoting.is_empty() || quoting == "strong" { return std.os.shell_quote(value) }
+    if quoting == "weak" {
+        let escaped = value.replace("\"", "\\\"")
+        return "\"$escaped\""
+    }
+    if quoting != "escape" { fail TaskError { reason: "quoting must be strong, weak, or escape" } }
+    if value.is_empty() { return "''" }
+    let result = ""
+    for ch in value.chars() {
+        if ch == '\n' { result.push("'\n'") }
+        else {
+            result.push("\\")
+            std.text.push_char(mut result, ch)
+        }
+    }
+    result
+}
+
+priv fn task_command(src: std.json.Value, root: str) -> std.json.Value needs { std.sys.Env } fails { TaskError } {
+    let options = if src.get_view("options").is_some() { field(src, "options") } else { parse("{}") }
+    task_fields(options, ["cwd","env","shell"], "task options")?
+    let cwd = root.clone()
+    if options.get_view("cwd").is_some() {
+        let dir = task_expand(field(options, "cwd"), root, "options.cwd must be a string")?
+        if dir.is_empty() { fail TaskError { reason: "options.cwd must not be empty" } }
+        cwd = std.path.join(root, dir)
+    }
+    let env = std.json.object()
+    if options.get_view("env").is_some() {
+        let .Object { keys, values } = field(options, "env") else { fail TaskError { reason: "options.env must be an object" } }
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if key.is_empty() || key.contains("=") || key.contains("\0") {
+                fail TaskError { reason: "options.env contains an invalid name" }
+            }
+            env.push(key, .Str(task_expand(values[i], root, "options.env values must be strings")?))
+        }
+    }
+    if src.get_view("command").is_none() { fail TaskError { reason: "Task is missing command" } }
+    let command = field(src, "command")
+    if src.get_view("args").is_some() && !field(src, "args").is_array() { fail TaskError { reason: "args must be an array" } }
+    let args = array(field(src, "args"))
+    let program = ""
+    let argv: Vec<std.json.Value> = []
+    if string(src, "type") == "process" {
+        if options.get_view("shell").is_some() { fail TaskError { reason: "options.shell requires a shell task" } }
+        program = task_expand(command, root, "Process command must be a string")?
+        if program.contains("/") && !program.starts_with("/") { program = std.path.join(cwd, program) }
+        for arg in args { argv.push(.Str(task_expand(arg, root, "Process args must be strings")?)) }
+    } else {
+        if options.get_view("shell").is_some() {
+            let shell = field(options, "shell")
+            task_fields(shell, ["executable","args"], "shell options")?
+            program = task_expand(field(shell, "executable"), root, "options.shell.executable must be a string")?
+            for arg in array(field(shell, "args")) {
+                argv.push(.Str(task_expand(arg, root, "Shell options args must be strings")?))
+            }
+            if argv.is_empty() || argv[argv.len() - 1].as_str() != .Some("-c") {
+                fail TaskError { reason: "Only POSIX-compatible shells with args ending in -c are supported" }
+            }
+        } else {
+            program = "/bin/sh"
+            argv.push(.Str("-c"))
+        }
+        let line = if command.is_str() && args.is_empty() {
+            task_expand(command, root, "Shell command must be a string")?
+        } else { task_word(command, root)? }
+        if line.trim().is_empty() { fail TaskError { reason: "Task command must not be empty" } }
+        for arg in args {
+            line.push(" ")
+            line.push(task_word(arg, root)?)
+        }
+        argv.push(.Str(line))
+    }
+    if program.trim().is_empty() { fail TaskError { reason: "Task executable must not be empty" } }
+    let out = std.json.object()
+    out.push("executable", .Str(program))
+    out.push("args", list(argv))
+    out.push("cwd", .Str(cwd))
+    out.push("env", env.finish())
+    out.finish()
+}
+
+priv struct TaskResolver {
+    priv root: str,
+    priv definitions: Map<str, std.json.Value> = Map.new(),
+    priv indices: Map<str, u64> = Map.new(),
+    priv tasks: Vec<std.json.Value> = [],
+}
+
+priv fn resolve_task(mut graph: TaskResolver, label: str) -> u64 needs { std.sys.Env } fails { TaskError } {
+    let shown = task_label(label)
+    if graph.indices.lookup(label) is .Some(index) {
+        if index == 0 { fail TaskError { reason: "Task dependency cycle at '$shown'" } }
+        return index - 1
+    }
+    let src = graph.definitions.get(label) ?? .Null
+    if src.is_null() { fail TaskError { reason: "A referenced task is missing or has duplicate labels in .vscode/tasks.json" } }
+    graph.indices.insert(label.clone(), 0)
+    task_fields(src, ["label", "type", "command", "args", "options", "dependsOn", "dependsOrder", "isBackground", "problemMatcher", "group", "detail", "presentation", "hide"], "task")?
+    if src.get_view("isBackground").is_some() && field(src, "isBackground").as_bool() != .Some(false) {
+        fail TaskError { reason: "Background tasks are unsupported" }
+    }
+    if src.get_view("problemMatcher").is_some() && field(src, "problemMatcher") != list([]) {
+        fail TaskError { reason: "Problem matchers are unsupported" }
+    }
+    let order = string(src, "dependsOrder")
+    if src.get_view("dependsOrder").is_some() && order != "sequence" && order != "parallel" {
+        fail TaskError { reason: "dependsOrder must be sequence or parallel" }
+    }
+    let refs = field(src, "dependsOn")
+    if src.get_view("dependsOn").is_some() && !refs.is_array() && !refs.is_str() {
+        fail TaskError { reason: "dependsOn must be a task label or an array of labels" }
+    }
+    let labels: Vec<std.json.Value> = if refs.is_str() { [refs.clone()] } else { array(refs) }
+    let kind = string(src, "type")
+    let command: std.json.Value = .Null
+    if kind == "shell" || kind == "process" { command = task_command(src, graph.root)? }
+    else if src.get_view("type").is_none() && src.get_view("command").is_none() && !labels.is_empty() {
+        if src.get_view("args").is_some() || src.get_view("options").is_some() {
+            fail TaskError { reason: "A dependency-only task cannot specify args or options" }
+        }
+    } else { fail TaskError { reason: "Only shell, process, and dependency-only tasks are supported" } }
+    let deps: Vec<std.json.Value> = []
+    for item in labels {
+        let .Str(name) = item else { fail TaskError { reason: "dependsOn entries must be task labels" } }
+        let index = resolve_task(mut graph, name)?
+        deps.push(std.json.Value.from_u64(index))
+    }
+    let row = std.json.object()
+    row.push("label", .Str(shown))
+    row.push("command", command)
+    row.push("dependencies", list(deps))
+    row.push("sequential", .Bool(order == "sequence"))
+    graph.tasks.push(row.finish())
+    graph.indices.insert(label.clone(), graph.tasks.len())
+    graph.tasks.len() - 1
+}
+
+priv fn compile_tasks(data: std.json.Value, root: str, selected: str) -> std.json.Value needs { std.sys.Env } fails { TaskError } {
+    task_fields(data, ["version", "tasks", "inputs"], "tasks.json")?
+    if string(data, "version") != "2.0.0" { fail TaskError { reason: "tasks.json version must be 2.0.0" } }
+    let definitions = field(data, "tasks")
+    if !definitions.is_array() { fail TaskError { reason: "tasks.json must have a tasks array" } }
+    if definitions.len() > 256 { fail TaskError { reason: "tasks.json exceeds the 256-task limit" } }
+    let graph = TaskResolver { root: root.clone() }
+    let defaults: Vec<str> = []
+    for entry in array(definitions) {
+        let .Str(label) = field(entry, "label") else { continue }
+        let group = field(entry, "group")
+        if string(group, "kind") == "build" && flag(group, "isDefault") { defaults.push(label.clone()) }
+        let duplicate = graph.definitions.contains(label)
+        graph.definitions.insert(label.clone(), if duplicate { .Null } else { entry.clone() })
+    }
+    let label = selected.clone()
+    if selected == r"${defaultBuildTask}" {
+        if defaults.len() != 1 { fail TaskError { reason: "tasks.json must define a single default build task" } }
+        label = defaults[0].clone()
+    }
+    let _ = resolve_task(mut graph, label)?
+    list(graph.tasks)
+}
+
+priv fn resolved_tasks(root: str, label: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let path = "$root/.vscode/tasks.json"
+    let prefix = "Cannot resolve preLaunchTask: Could not read .vscode/tasks.json"
+    let file = std.sys.Fs.read_regular_bounded(path, 4194304) catch {
+        std.sys.IoError { kind, .. } => {
+            let cause = match kind {
+                .NotFound => "Missing",
+                .Denied => "PermissionDenied",
+                .IsDir => "NotRegularFile",
+                .Invalid => if file_kind(path, .File) { "TooLarge" } else { "NotRegularFile" },
+                _ => "ReadFailed",
+            }
+            return problem("$prefix ($cause)")
+        },
+    }
+    let raw = file.to_str() ?? return problem("$prefix (InvalidUtf8)")
+    compile_tasks(jsonc(raw), root, label) catch {
+        TaskError { reason } => problem("Cannot resolve preLaunchTask: $reason"),
+    }
+}

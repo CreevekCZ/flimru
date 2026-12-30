@@ -1,0 +1,64 @@
+namespace flimru
+
+test "terminal transcript publishes complete UTF-8 once and excludes ANSI" {
+    let t = Transcript {}
+    let _ = Transcript.feed(mut t, "10%\r90%\r\x1b[2Kdone\r", false)
+    assert t.text.is_empty()
+    let _ = Transcript.feed(mut t, "\n\x1b[31m🚀\x1b[0m\x1b]52;c;ignored\x07\r\nnext\txx\x08", false)
+    assert t.tail(100) == "done\n🚀\n"
+    let _ = Transcript.feed(mut t, "", true)
+    assert t.tail(100) == "done\n🚀\nnext\tx"
+    let page = t.page(parse(r#"{"cursor":0,"limit":8}"#))
+    assert string(page, "text") == "done\n"
+    assert number(page, "cursor") == 5
+    assert string(t.page(parse(r#"{"cursor":5,"limit":4}"#)), "text") == "🚀"
+}
+
+test "escaped sgr and failure context" {
+    let t = Transcript {}
+    let _ = Transcript.feed(mut t, "one\\^[[3", false)
+    let _ = Transcript.feed(mut t, "1mred\\^[[0m\r\n", true)
+    assert t.tail(100) == "onered\n"
+    assert failure_summary("oops\nError: broken\nBUILD FAILED\n", "exit") == "Error: broken"
+}
+
+test "spinner redraws never move a committed cursor" {
+    let t = Transcript {}
+    let _ = t.feed("Starting\r\nprogress 1\r", false)
+    let first = t.page(parse(r#"{"cursor":0}"#))
+    assert string(first, "text") == "Starting\n"
+    let _ = t.feed("progress 2\r\x1b[", false)
+    let _ = t.feed("2Kprogress 3\x1b[1Gprogress 4\r", false)
+    let redraws = t.page(first)
+    assert number(redraws, "cursor") == number(first, "cursor")
+    assert string(redraws, "text").is_empty()
+    let _ = t.feed("Complete!\x08.\r\npartial final line", false)
+    let next = t.page(first)
+    assert string(next, "text") == "Complete.\n"
+    let _ = t.feed("", true)
+    assert string(t.page(next), "text") == "partial final line"
+    let _ = t.feed("discarded\r\x1b[K", true)
+    assert t.tail(100) == "Starting\nComplete.\npartial final line"
+}
+
+test "log tail and fixed end cursor never return a partial character" {
+    let t = Transcript {}
+    let left: [u8; 2] = [240, 159]
+    let right: [u8; 2] = [154, 128]
+    let _ = t.feed("build\r\r\n\x1b[31m", false)
+    let _ = t.feed(left, false)
+    let _ = t.feed(right, false)
+    let _ = t.feed("\x1b[0m\r\nnext\tline\r", true)
+    let first = t.page(parse(r#"{"cursor":0,"limit":9}"#))
+    assert string(first, "text") == "build\n"
+    let rest = t.page(put(first, "until", field(first, "end_cursor")))
+    assert string(rest, "text") == "🚀\nnext\tline\n"
+    assert string(t.page(parse(r#"{"limit":4,"until":11}"#)), "text") == "\n"
+    assert string(t.page(parse(r#"{"cursor":7,"until":11}"#)), "text") == "\n"
+}
+
+test "failed setup prefers actionable task errors and limits unrelated output" {
+    assert failure_summary("Error: preLaunchTask Setup failed\nlib/main.dart: Error: noise\n", "exit") == "Error: preLaunchTask Setup failed"
+    assert failure_summary("first\nsecond\nthird\nfourth\nBUILD FAILED\n", "exit") == "second\nthird\nfourth"
+    assert failure_summary("BUILD FAILED\n", "Exited with code 1") == "Exited with code 1"
+}

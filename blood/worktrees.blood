@@ -1,0 +1,367 @@
+namespace flimru
+
+pub fn path_hash(path: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(path))
+}
+
+pub fn git_root(path: str) -> str needs { std.sys.Fs } {
+    let dir = path.clone()
+    while !dir.is_empty() {
+        if !path_absent(std.path.join(dir, ".git")) { return dir }
+        let up = std.path.parent(dir) ?? ""
+        if up == dir { break }
+        dir = up
+    }
+    ""
+}
+
+priv fn git_text(dir: str, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = dir.clone()
+    cmd.args = args.clone()
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if pair.0 == "GIT_DIR" || pair.0 == "GIT_WORK_TREE" || pair.0 == "GIT_COMMON_DIR" { continue }
+        env.push("${pair.0}=${pair.1}")
+    }
+    cmd.env = .Some(env)
+    cmd.timeout_ns = 3000000000
+    let out = std.sys.Process.run(cmd) ?? return ""
+    if out.stdout.len() > 1048576 { return "" }
+    out.stdout
+}
+
+priv fn common_dir(dir: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let raw = git_text(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    if !raw.ends_with("\n") { return "" }
+    let path: str = raw[0..raw.len()-1].clone()
+    let resolved = std.sys.Fs.resolve(path) ?? ""
+    resolved.clone()
+}
+
+priv fn identity(common: str, relative: str) -> str {
+    "$common\0$relative\0"
+}
+
+pub fn owner_key(project: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let root = git_root(project)
+    if root.is_empty() { return project.clone() }
+    let common = common_dir(project)
+    if common.is_empty() { return "" }
+    let relative = if root == project { "" } else { std.path.relative(root, project) }
+    "git:${path_hash(identity(common, relative))}"
+}
+
+// Linux's traditional struct stat has no creation time. Read all selector
+// metadata in one statx call when possible, just as Rust's symlink_metadata
+// does. Old kernels and filtered syscalls fall back to lstat.
+priv fn linux_selector_stat(path: str) -> Option<std.os.StatxBuf> needs { std.os.Libc } {
+    let dir = std.os.DirFd.open_dir("/") ?? return .None
+    defer std.os.DirFd.close_quiet(move dir)
+    let name = std.bytes.Bytes.with_capacity(path.len()+1)
+    name.push_str(path)
+    name.push_byte(0)
+    let st = std.os.zero_statx()
+    let fields = std.os.STATX_TYPE | std.os.STATX_INO | std.os.STATX_MTIME
+    dir.statx_in(name,0,path.len(),std.os.AT_SYMLINK_NOFOLLOW,fields | std.os.STATX_BTIME,mut st) ?? return .None
+    if (st.mask & fields) != fields { return .None }
+    .Some(st)
+}
+
+// Rust writes Duration::as_nanos() as a little-endian u128.
+priv fn selector_birth(mut bytes: std.bytes.Bytes, sec: i64, nsec: i64) {
+    if sec < 0 || nsec < 0 || nsec >= 1000000000 {
+        bytes.push_u64_le(0)
+        bytes.push_u64_le(0)
+        return
+    }
+    let seconds = sec.to_u64()
+    let low = seconds.wrapping_mul(1000000000)
+    let total = low.wrapping_add(nsec.to_u64())
+    bytes.push_u64_le(total)
+    bytes.push_u64_le(seconds.mul_hi(1000000000) + if total < low { 1u64 } else { 0u64 })
+}
+
+priv fn append_statx(mut bytes: std.bytes.Bytes, st: std.os.StatxBuf) -> bool {
+    let kind = st.mode & 0xF000
+    if kind != 0x4000 && kind != 0x8000 { return false }
+    bytes.push_u64_le(st.dev())
+    bytes.push_u64_le(st.ino)
+    if (st.mask & std.os.STATX_BTIME) != 0 {
+        selector_birth(mut bytes,st.btime_sec,st.btime_nsec.to_i64())
+    } else { selector_birth(mut bytes,0,0) }
+    if kind == 0x8000 {
+        bytes.push_u64_le(st.mtime_sec.to_u64())
+        bytes.push_u64_le(st.mtime_nsec.to_u64())
+    }
+    true
+}
+
+// Include device/inode and birth time, never directory mtime. Ordinary
+// edits to an app must not invalidate selectors already held by MCP.
+priv fn token(common: str, relative: str, root: str, checkout: (str,str)) -> str needs { std.os.Libc } {
+    let (name,project) = checkout
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(identity(common, relative))
+    bytes.push_str("$root\0$name\0")
+    for path in [common.clone(), root.clone(), project.clone(), "$root/.git"] {
+        if std.os.linux() && linux_selector_stat(path) is .Some(stx) {
+            if !append_statx(mut bytes,stx) { return "" }
+            continue
+        }
+        let st = std.os.lstat_bytes(path) ?? return ""
+        let kind = std.sys.stat_meta(st).kind
+        if kind != .File && kind != .Dir { return "" }
+        bytes.push_u64_le(std.sys.stat_dev(st))
+        bytes.push_u64_le(std.sys.stat_ino(st))
+        let birth = std.sys.stat_birth(st) ?? std.os.Timespec { sec: 0, nsec: 0 }
+        selector_birth(mut bytes,birth.sec,birth.nsec)
+        if kind == .File {
+            let time = std.sys.stat_mtime(st)
+            bytes.push_u64_le(time.sec.to_u64())
+            bytes.push_u64_le(time.nsec.to_u64())
+        }
+    }
+    "wt:${std.enc.hex_str(std.crypto.sha256(bytes.view_of()))}"
+}
+
+pub fn tree_list(opts: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let origin = string(opts, "project")
+    let base = git_root(origin)
+    if base.is_empty() { return list([]) }
+    let common = common_dir(origin)
+    if common.is_empty() { return problem("Git rev-parse --show-toplevel failed. Refresh worktrees.") }
+    let relative = if base == origin { "" } else { std.path.relative(base, origin) }
+    let top = git_text(origin, ["rev-parse","--show-toplevel"])
+    if top != "$base\n" { return problem("Git rev-parse --show-toplevel failed. Refresh worktrees.") }
+    let raw = git_text(origin, ["worktree", "list", "--porcelain", "-z"])
+    if raw.is_empty() || "git:${path_hash(identity(common, relative))}" != string(opts, "key") {
+        return problem("Could not discover Git worktrees. Refresh worktrees and try again.")
+    }
+    let rows: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    let launch = string(opts, "launch")
+    let file = if launch.is_empty() { ".vscode/launch.json" }
+        else if launch.starts_with("/") { std.path.relative(origin, launch) }
+        else { launch.clone() }
+    for block in raw.split("\0\0") {
+        let listed = ""
+        let branch = ""
+        let head = ""
+        let reason = ""
+        for part in block.split("\0") {
+            if part.starts_with("worktree ") { listed = part[9..part.len()].clone() }
+            if part.starts_with("branch refs/heads/") { branch = part[18..part.len()] }
+            if part.starts_with("HEAD ") { head = part[5..part.len()] }
+            if part.starts_with("prunable") { reason = "Checkout is missing or no longer linked" }
+        }
+        if listed.is_empty() || block.split("\0").contains("bare") { continue }
+        let root = std.sys.Fs.resolve(listed) ?? listed.clone()
+        if seen.contains(root) { continue }
+        seen.push(root.clone())
+        if branch.is_empty() {
+            branch = if head.len() >= 7 { "Detached · ${head[0..7]}" } else { "No commits" }
+        }
+        let project = if relative.is_empty() { root.clone() } else { std.path.join(root, relative) }
+        let here = project == origin
+        let config = std.path.join(project, file)
+        if !reason.is_empty() {
+            // Preserve the prunable checkout reason reported by Git.
+        } else if !here && (file == ".." || file.starts_with("../")) {
+            reason = "The launch file is outside the original Flutter workspace"
+        } else if !file_kind(project,.Dir) {
+            reason = "Flutter workspace directory is missing"
+        } else if (std.sys.Fs.resolve(project) ?? "") != project || git_root(project) != root {
+            reason = "The Flutter workspace is redirected or inside a different Git checkout"
+        } else if !here && !file_kind(config,.File) {
+            if !path_absent(config) { reason = "The launch path must resolve to a readable file" }
+            else if !launch.is_empty() || !file_kind("$project/pubspec.yaml", .File) { reason = "No launch file in this checkout" }
+            else if !manifest_matches(project,false) || !local_catalog(root, project, config) {
+                reason = "Use a Flutter project and entry point inside this worktree"
+            }
+        }
+        let selector = token(common, relative, root, (branch.clone(),project.clone()))
+        if selector.is_empty() && reason.is_empty() { reason = "Unexpected Git metadata" }
+        let row = std.json.object()
+        row.push("name", .Str(branch.clone()))
+        row.push("root", .Str(root.clone()))
+        row.push("workspace", .Str(project.clone()))
+        row.push("default", .Bool(here))
+        if reason.is_empty() {
+            row.push("selector", .Str(selector.clone()))
+            row.push("unavailable", .Null)
+        } else {
+            row.push("selector", .Null)
+            row.push("unavailable", .Str(reason.clone()))
+        }
+        rows.push(row.finish())
+    }
+    if rows.is_empty() { return problem("Git returned no worktrees") }
+    list(rows)
+}
+
+// Even a valid Git selector does not authorize loading a different
+// checkout's launch file through a symlink.
+priv fn local_catalog(root: str, project: str, file: str) -> bool needs { std.sys.Fs } {
+    let paths: Vec<str> = [file.clone()]
+    if !file_kind(file,.File) {
+        paths = ["$project/pubspec.yaml"]
+        for path in ["$project/.vscode", "$project/lib/main.dart"] {
+            if !path_absent(path) { paths.push(path.clone()) }
+        }
+    }
+    for path in paths {
+        let actual = std.sys.Fs.resolve(path) ?? return false
+        if !actual.starts_with("$root/") { return false }
+    }
+    true
+}
+
+pub fn select_tree(opts: std.json.Value, trees: std.json.Value, req: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !trees.is_array() { return trees.clone() }
+    let selector = string(req, "worktree")
+    let project = string(opts, "project")
+    if trees.len() == 0 && selector.is_empty() {
+        return put(.Null, "workspace", .Str(project.clone()))
+    }
+    let canonical = if selector.starts_with("/") { std.sys.Fs.resolve(selector) ?? "" } else { "" }
+    let picked: std.json.Value = .Null
+    for row in array(trees) {
+        let ok = if selector.is_empty() { flag(row, "default") }
+            else { string(row, "name") == selector || string(row, "selector") == selector
+                || string(row, "workspace") == canonical || string(row, "root") == canonical }
+        if ok {
+            if !picked.is_null() { return problem("Ambiguous worktree. Choose its exact path or ID.") }
+            picked = row.clone()
+        }
+    }
+    if picked.is_null() && field(req,"listed_root").is_str() {
+        for row in array(trees) {
+            if field(row,"root") == field(req,"listed_root") { return problem("Worktree changed since it was listed. Refresh worktrees.") }
+        }
+        return problem("This worktree no longer belongs to this repository. Refresh worktrees.")
+    }
+    if picked.is_null() { return problem("Unknown or stale worktree. Refresh worktrees and select a current path or ID.") }
+    if !string(picked, "unavailable").is_empty() { return problem(string(picked, "unavailable")) }
+    let dest = string(picked,"workspace")
+    let root = string(picked,"root")
+    if !flag(picked,"default") {
+        let explicit = string(opts,"launch")
+        let path = if explicit.starts_with("/") { std.path.relative(project,explicit) }
+            else if explicit.is_empty() { ".vscode/launch.json" } else { explicit.clone() }
+        if !local_catalog(root,dest,std.path.join(dest,path)) {
+            return problem("A Flutter project path resolves outside this worktree. Refresh worktrees.")
+        }
+    }
+    if common_dir(dest) != common_dir(project) || git_text(dest,["rev-parse","--show-toplevel"]) != "$root\n" {
+        return problem("The worktree changed. Refresh worktrees and select it again.")
+    }
+    picked
+}
+
+// Resolve the linked .git marker without launching another Git process on
+// the owner's PTY loop. The client already checked list membership with Git.
+priv fn marker_path(folder: str, file: str, prefix: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file,65536) ?? return ""
+    let raw = bytes.to_str() ?? return ""
+    if !raw.starts_with(prefix) { return "" }
+    let path = raw[prefix.len()..raw.len()].trim()
+    if path.is_empty() { return "" }
+    std.sys.Fs.resolve(std.path.join(folder,path)) ?? ""
+}
+
+pub fn checkout_stamp(row: std.json.Value, key: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    let root = string(row,"root")
+    let project = string(row,"workspace")
+    if project.is_empty() || (std.sys.Fs.resolve(project) ?? "") != project || git_root(project) != root { return "" }
+    if root.is_empty() { return if project == key { project.clone() } else { "" } }
+    let marker = "$root/.git"
+    let registration = if file_kind(marker,.Dir) { marker.clone() }
+        else { marker_path(root,marker,"gitdir: ") }
+    if registration.is_empty() { return "" }
+    let common = if path_absent("$registration/commondir") { registration.clone() }
+        else { marker_path(registration,"$registration/commondir","") }
+    let relative = if root == project { "" } else { std.path.relative(root,project) }
+    if common.is_empty() || "git:${path_hash(identity(common,relative))}" != key { return "" }
+    let expected = token(common,relative,root,(string(row,"name"),project.clone()))
+    if expected.is_empty() || expected != string(row,"selector") { return "" }
+    let result = expected.clone()
+    for path in [registration.clone(),"$registration/HEAD"] {
+        let st = std.os.lstat_bytes(path) ?? return ""
+        let meta = std.sys.stat_meta(st)
+        if meta.kind != .Dir && meta.kind != .File { return "" }
+        result.push("-${std.sys.stat_dev(st)}-${std.sys.stat_ino(st)}")
+        if meta.kind == .File {
+            let when = std.sys.stat_mtime(st)
+            result.push("-${meta.len}-${when.sec}-${when.nsec}")
+        }
+    }
+    result
+}
+
+test "Linux selector bytes include optional creation time and only marker file mtimes" {
+    let st = std.os.zero_statx()
+    st.mode = 0x41ED
+    st.dev_major = 8
+    st.dev_minor = 1
+    st.ino = 42
+    st.btime_sec = 1700000000
+    st.btime_nsec = 123456789
+    st.mtime_sec = 7
+    st.mtime_nsec = 9
+    let ids = "01080000000000002a00000000000000"
+    let birth = "15cd853dfe9c97170000000000000000"
+    let marker = "07000000000000000900000000000000"
+    let absent = std.bytes.Bytes.new()
+    assert append_statx(mut absent,st)
+    assert std.enc.hex_str(absent.view_of()) == "${ids}00000000000000000000000000000000"
+    let directory = std.bytes.Bytes.new()
+    st.mask = std.os.STATX_BTIME
+    assert append_statx(mut directory,st)
+    assert std.enc.hex_str(directory.view_of()) == "$ids$birth"
+    let file = std.bytes.Bytes.new()
+    st.mode = 0x81A4
+    assert append_statx(mut file,st)
+    assert std.enc.hex_str(file.view_of()) == "$ids$birth$marker"
+    st.mode = 0xA1FF
+    let link = std.bytes.Bytes.new()
+    assert !append_statx(mut link,st)
+    assert link.len() == 0
+}
+
+test "Creation time uses all 128 bits, keeps subsecond values and rejects pre-epoch values" {
+    let times = std.bytes.Bytes.new()
+    selector_birth(mut times,18446744073,999999999)
+    selector_birth(mut times,0,1)
+    selector_birth(mut times,-1,999999999)
+    assert std.enc.hex_str(times.view_of()) == "ffe34f110000000001000000000000000100000000000000000000000000000000000000000000000000000000000000"
+}
+
+test "Worktree selectors survive ordinary edits but never follow a replaced Git marker" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("flimru-selector")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let marker = "$root/.git"
+        std.sys.Fs.make_dir_all(marker)?
+        let initial = token(marker,"",root,("main",root.clone()))
+        assert initial.starts_with("wt:")
+        std.sys.write_text("$root/new.dart","")?
+        assert initial == token(marker,"",root,("main",root.clone()))
+        if std.os.linux() {
+            let parent = std.os.DirFd.open_dir(root)?
+            defer std.os.DirFd.close_quiet(move parent)
+            let direct = std.os.zero_statx()
+            if (try parent.statx_self(std.os.STATX_LITE_MTIME | std.os.STATX_BTIME,mut direct)).is_ok() {
+                let read = linux_selector_stat(root)
+                assert read.is_some()
+                let st = read ?? std.os.zero_statx()
+                assert st.ino == direct.ino && st.dev() == direct.dev()
+                assert st.btime_sec == direct.btime_sec && st.btime_nsec == direct.btime_nsec
+            }
+        }
+        std.sys.Fs.rename(marker,"$root/old")?
+        std.os.symlink("$root/old",marker)?
+        assert token(marker,"",root,("main",root.clone())).is_empty()
+    }
+}

@@ -1,0 +1,250 @@
+namespace flimru
+
+priv fn usage_error(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $s")
+    2
+}
+
+priv fn failed(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Error: $s")
+    1
+}
+
+priv fn output(text: str) -> u8 needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(text) ?? return 1
+    0
+}
+
+priv fn read_logs(opts: std.json.Value, req: std.json.Value, follow: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let page = put(put(req,"cursor",.from_u64(0)),"limit",.from_u64(65536))
+    let error_shown = false
+    loop {
+        let reply = dispatch(opts,page)
+        let error = string(reply,"error")
+        if !error.is_empty() { return failed(error) }
+        if !error_shown && field(reply,"error_summary").is_str() {
+            std.sys.Stdio.eprintln("Run failed: ${string(reply,"error_summary")}")
+            error_shown = true
+        }
+        if flag(reply,"truncated") { std.sys.Stdio.eprintln("Some earlier console output is outside the retained history.") }
+        if !(std.sys.Stdio.write_out_or_broken_pipe(string(reply,"text")) ?? return 1) { return 0 }
+        let cursor = number(reply,"cursor")
+        if !follow && page.get_view("until").is_none() { page = put(page,"until",field(reply,"end_cursor")) }
+        if cursor >= number(reply,"end_cursor") {
+            if !follow { return 0 }
+            if string(reply,"state") == "ended" {
+                std.sys.Stdio.eprintln("Session ended: ${string(reply,"outcome")}")
+                return 0
+            }
+            std.time.sleep(std.time.millis(150))
+        }
+        page = put(page,"cursor",.from_u64(cursor))
+    }
+}
+
+priv fn session_cli(opts: std.json.Value, command: str, positionals: Vec<str>, args: std.json.Value, follow: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let action = match command {
+        "reload" | "restart" | "stop" | "control" => "control",
+        "list" | "inspect" => "sessions",
+        "logs" | "targets" | "history" | "start" => command.clone(),
+        _ => return usage_error("Expected a session command. Use flimru session --help."),
+    }
+    let count: u64 = match command {
+        "control" => 2,
+        "inspect" | "reload" | "restart" | "stop" | "logs" => 1,
+        "history" => std.num.min(positionals.len(),1),
+        _ => 0,
+    }
+    if positionals.len() != count || (follow && action != "logs") { return usage_error(help_text(command)) }
+    let req = args.clone()
+    if count > 0 { req = put(req,"id",.Str(positionals[0].clone())) }
+    if action == "control" {
+        req = put(req,"control",.Str(if count == 2 { positionals[1].clone() } else { command.clone() }))
+    }
+    let reason = validate_request(action,req)
+    if !reason.is_empty() { return usage_error(reason) }
+    req = put(req,"action",.Str(action.clone()))
+    if action == "logs" { return read_logs(opts,req,follow) }
+    let full = action == "history" && count > 0
+    if full { req = put(req,"full",.Bool(true)) }
+    let result = dispatch(opts,req)
+    if !string(result,"error").is_empty() { return failed(string(result,"error")) }
+    if full { return output(string(result,"text")) }
+    let text = result.encode()
+    output("${std.json.format_pretty(text) ?? text.clone()}\n")
+}
+
+priv fn resolve_opts(raw: std.json.Value, viewer: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let path = raw.get("project") ?? .Str(".")
+    let dir = std.path.resolve(path.as_str() ?? ".") ?? return problem("Project directory not found")
+    let stat = std.sys.Fs.stat(dir) ?? return problem("Project directory not found")
+    if stat.kind != .Dir { return problem("PROJECT must be a directory") }
+    let project = if raw.get_view("launch").is_some() { dir.clone() } else { workspace(dir) }
+    let opts = put(raw,"project",.Str(project.clone()))
+    let exe = std.os.self_path() ?? return problem("Could not resolve Flimru executable")
+    opts = put(opts,"exe",.Str(exe))
+    opts = put(opts,"state",.Str(state_path(raw)))
+    let flutter = string(raw,"flutter")
+    if flutter.contains("/") && !flutter.starts_with("/") {
+        opts = put(opts,"flutter",.Str(std.path.join(std.sys.Fs.resolve(".") ?? ".",flutter)))
+    }
+    if viewer { opts = put(opts,"viewer",.from_u64(std.os.current_pid().to_u64())) }
+    if raw.get_view("refresh_interval").is_none() { opts = put(opts,"refresh_interval",.from_u64(10)) }
+    if raw.get_view("check").is_some() { return opts }
+    // A nested project may lose pubspec.yaml while a console is still
+    // running. Do not silently route its commands to an outer project.
+    if dir != project {
+        let candidate = dir.clone()
+        while candidate != project && !candidate.is_empty() {
+            let route = owner_key(candidate)
+            if !route.is_empty() {
+                let found = remote(put(opts,"key",.Str(route)),view_request("settings"))
+                if field(found,"options").is_object() {
+                    project = candidate.clone()
+                    opts = put(opts,"project",.Str(project.clone()))
+                    break
+                }
+            }
+            let parent = std.path.parent(candidate) ?? ""
+            if parent == candidate { break }
+            candidate = parent
+        }
+    }
+    let key = owner_key(project)
+    if key.is_empty() { return problem("Could not discover Git worktrees.") }
+    opts = put(opts,"key",.Str(key.clone()))
+    opts
+}
+
+priv fn session_command(s: str) -> bool {
+    match s {
+        "list" | "inspect" | "targets" | "start" | "logs" | "history" | "reload" | "restart" | "stop" | "control" => true,
+        _ => false,
+    }
+}
+
+priv fn nested_help(mode: str, words: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio } {
+    let location = mode.clone()
+    for i in start..words.len() {
+        let word = words[i]
+        if word == "help" && (location.is_empty() || location == "session") && i+1 == words.len() {
+            let prefix = if location.is_empty() { "" } else { "session " }
+            return output("Print this message or the help of the given subcommand(s)\n\nUsage: flimru ${prefix}help [COMMAND]...\n\nArguments:\n  [COMMAND]...  Print help for the subcommand(s)\n")
+        }
+        if (location.is_empty() && (word == "mcp" || word == "session")) || (location == "session" && session_command(word)) {
+            location = word.clone()
+        } else { return usage_error("unrecognized subcommand '$word'") }
+    }
+    output(help_text(location))
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, pty.PtySys, std.tasks.PoolTasks, std.sys.ProcSys, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "--blood-owner" { return owner(parse(args[1])) }
+        if args.len() == 2 && args[0] == "--blood-tasks" { return run_tasks(args[1]) }
+        let mode = ""
+        let command = ""
+        let follow = false
+        let local_project = false
+        let positional: Vec<str> = []
+        let settings = parse("{}")
+        let params = parse("{}")
+        let i: u64 = 0
+        while i < args.len() {
+            let item = args[i]
+            i += 1
+            if item == "--help" || item == "-h" {
+                return output(help_text(if command.is_empty() { mode } else { command }))
+            }
+            if item == "help" && command.is_empty() && (mode == "session" || (mode.is_empty() && i == 1)) {
+                return nested_help(mode,args,i)
+            }
+            if item == "--version" || item == "-V" {
+                if !mode.is_empty() { return usage_error("unexpected argument '$item' found") }
+                return output("flimru 0.3.1\n")
+            }
+            if item == "--" {
+                while i < args.len() { positional.push(args[i].clone()); i += 1 }
+                break
+            }
+            if !item.starts_with("-") {
+                if i == 1 && (item == "session" || item == "mcp") { mode = item.clone() }
+                else if mode == "session" && command.is_empty() {
+                    if !session_command(item) { return usage_error("unrecognized subcommand '$item'") }
+                    command = item.clone()
+                }
+                else { positional.push(item.clone()) }
+                continue
+            }
+            if !item.starts_with("--") { return usage_error("Unexpected option $item") }
+            let split = item.find("=") ?? item.len()
+            if item[2..split].contains("_") { return usage_error("unexpected argument '$item' found") }
+            let key = item[2..split].clone().replace("-","_")
+            let setting = match key {
+                "project" => !mode.is_empty(),
+                "check" | "no_mouse" => mode.is_empty(),
+                "flutter" | "launch" | "fvm" | "no_project_helpers" | "state" | "refresh_interval" | "multi" => command.is_empty(),
+                _ => false,
+            }
+            let option = match key {
+                "worktree" => command == "targets" || command == "start" || command == "history",
+                "show_incompatible" | "config_offset" => command == "targets",
+                "entry" | "mode" | "flavor" | "config" | "config_index" | "device" => command == "start",
+                "follow" => command == "logs",
+                _ => false,
+            }
+            if !setting && !option { return usage_error("Unexpected option $item") }
+            // --project is global to the session subtree. A value after
+            // the action supersedes a value on its parent exactly once.
+            if key == "project" && !command.is_empty() && !local_project { local_project = true }
+            else if settings.get_view(key).is_some() || params.get_view(key).is_some() || (key == "follow" && follow) {
+                return usage_error("Duplicate option $item")
+            }
+            let boolean = match key {
+                "check" | "no_mouse" | "fvm" | "no_project_helpers" | "multi" | "follow" | "show_incompatible" => true,
+                _ => false,
+            }
+            let value: std.json.Value = .Bool(true)
+            if boolean {
+                if split < item.len() { return usage_error("Unexpected value for $item") }
+            } else {
+                let v = ""
+                if split < item.len() { v = item[split+1..item.len()].clone() }
+                else {
+                    if i == args.len() || (args[i].starts_with("-") && args[i] != "-") { return usage_error("Expected a value for $item") }
+                    v = args[i].clone()
+                    i += 1
+                }
+                if v.is_empty() && setting { return usage_error("Expected a value for $item") }
+                if key == "refresh_interval" || key == "config_index" || key == "config_offset" {
+                    if v.starts_with("+") { v = v[1..v.len()].clone() }
+                    let n = std.num.parse_u64(v) ?? return usage_error("Invalid value for $item")
+                    if key == "refresh_interval" && (n < 2 || n > 3600) { return usage_error("Refresh interval must be 2..3600") }
+                    value = .from_u64(n)
+                } else { value = .Str(v.clone()) }
+            }
+            if setting { settings = put(settings,key,value) }
+            else if key == "follow" { follow = true }
+            else { params = put(params,key,value) }
+        }
+        if flag(settings,"fvm") && settings.get_view("flutter").is_some() { return usage_error("--flutter conflicts with --fvm") }
+        if mode.is_empty() {
+            if positional.len() > 1 { return usage_error("Expected one project directory") }
+            if positional.len() == 1 { settings = put(settings,"project",.Str(positional[0].clone())) }
+        } else if mode == "mcp" && !positional.is_empty() { return usage_error(help_text("mcp")) }
+        let opts = resolve_opts(settings,mode.is_empty() && !flag(settings,"check"))
+        if !string(opts,"error").is_empty() { return failed(string(opts,"error")) }
+        if mode == "session" { return session_cli(opts,command,positional,params,follow) }
+        if mode == "mcp" { return serve(opts) }
+        if flag(opts,"check") {
+            let targets = catalog(put(opts,"all",.Bool(true)),false)
+            if !string(targets,"error").is_empty() { return failed(string(targets,"error")) }
+            return output(check_report(targets))
+        }
+        if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+            return failed("An interactive terminal is required. Use --check to validate configuration.")
+        }
+        screen(opts)
+    }
+}

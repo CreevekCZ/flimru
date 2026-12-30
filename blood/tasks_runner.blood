@@ -1,0 +1,202 @@
+namespace flimru
+
+// The PTY spawns this binary recursively. Its argv contains an opaque file
+// name only. The reader checks and unlinks the same descriptor before use.
+pub fn prepare_tasks(plan: std.json.Value, exe: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let label = string(plan, "task")
+    if label.is_empty() { return plan.clone() }
+    let tasks = resolved_tasks(string(plan, "workspace"), label)
+    if !tasks.is_array() { return tasks }
+    let secret_values: Vec<std.json.Value> = []
+    for task in array(tasks) {
+        if field(field(task, "command"), "env") is .Object { values, .. } {
+            for i in 0..values.len() { secret_values.push(values[i].clone()) }
+        }
+    }
+    let payload = std.json.object()
+    payload.push("tasks", tasks)
+    for k in ["executable", "args", "env"] { payload.push(k, field(plan, k)) }
+    let body = payload.finish().encode()
+    if body.len() > 16777216 { return problem("Pre-launch task plan exceeds 16 MiB.") }
+    let (pid, seed) = std.sys.Fs.temp_seed("flimru-prelaunch")
+    let nonce = std.crypto.sha256("$pid-$seed")
+    let leaf = "flimru-prelaunch-${std.enc.hex_str(nonce[0..16])}"
+    let path = std.path.join(std.sys.temp_dir(), leaf)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384) ?? return problem("Could not prepare pre-launch task runner")
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.os.write_all(fd, body)).is_err() {
+        std.os.unlink_quiet(path)
+        return problem("Could not write pre-launch task plan")
+    }
+    let wrapper = put(plan, "task_file", .Str(path.clone()))
+    wrapper = put(wrapper, "task_values", list(secret_values))
+    wrapper = put(wrapper, "original_env", field(plan, "env"))
+    wrapper = put(wrapper, "original_args", field(plan, "args"))
+    wrapper = put(wrapper, "env", parse("{}"))
+    wrapper = put(wrapper, "executable", .Str(exe.clone()))
+    put(wrapper, "args", list([.Str("--blood-tasks"), .Str(path)]))
+}
+
+priv fn take_task_plan(path: str) -> std.json.Value needs { std.sys.Fs, std.os.Libc } {
+    let name = std.path.file_name(path) ?? return .Null
+    if !name.starts_with("flimru-prelaunch-") || name.len() != 49 { return .Null }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .Null
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = fd.fstat() ?? return .Null
+    let uid = std.os.current_euid() ?? return .Null
+    if std.sys.stat_uid(stat) != uid || (std.sys.stat_mode(stat) & 0xF1FF) != 0x8180 || std.sys.stat_nlink(stat) != 1 { return .Null }
+    let linked = std.os.lstat(path) ?? return .Null
+    if std.sys.stat_ino(stat) != std.sys.stat_ino(linked) || std.sys.stat_dev(stat) != std.sys.stat_dev(linked) { return .Null }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 16777216) ?? return .Null
+    let data = std.json.Value.parse_bytes(bytes.view_of()) ?? return .Null
+    if !field(data, "tasks").is_array() || !field(data, "executable").is_str() { return .Null }
+    std.os.unlink_quiet(path)
+    data
+}
+
+priv fn task_env_pairs(env: std.json.Value) -> Vec<str> needs { std.sys.Env } {
+    let vars: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if env.get_view(pair.0).is_none() { vars.push("${pair.0}=${pair.1}") }
+    }
+    if env is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let v = values[i].as_str() ?? ""
+            vars.push("${keys[i]}=$v")
+        }
+    }
+    vars
+}
+
+priv fn task_args(command: std.json.Value) -> Vec<str> {
+    let args: Vec<str> = []
+    for arg in array(field(command, "args")) { args.push(arg.as_str() ?? "") }
+    args
+}
+
+priv linear struct TaskChild {
+    priv index: u64,
+    priv child: std.sys.IoChild,
+}
+
+priv fn cancel_tasks(move jobs: Vec<TaskChild>) needs { std.sys.Process } {
+    jobs.drain_with { move job =>
+        let TaskChild { child, index: _ } = move job
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+priv fn poll_tasks(mut jobs: Vec<TaskChild>, tasks: Vec<std.json.Value>, mut done: Vec<bool>) -> str needs { std.sys.Process } {
+    let error = ""
+    let pending = std.mem.replace(mut jobs, Vec.new_linear<TaskChild>())
+    while pending.len_linear() > 0 {
+        let .Ok(job) = try pending.pop_linear() else { break }
+        let TaskChild { index, child } = move job
+        let polled = try child.try_wait()
+        if polled is .Ok(.None) {
+            jobs.push_linear(TaskChild { index, child: move child })
+        } else {
+            let status = std.sys.IoChild.close_exit(move child) ?? .Unknown
+            if status is .Code(0) { done[index] = true }
+            else if error.is_empty() {
+                let name = string(tasks[index], "label")
+                let reason = match status {
+                    .Code(code) => "exit status: $code",
+                    .Signal(signal) => "signal: $signal",
+                    .Unknown => "unknown exit status",
+                }
+                error = "preLaunchTask '$name' failed ($reason)"
+            }
+        }
+    }
+    cancel_tasks(move pending)
+    error
+}
+
+// Tasks are postordered by validation. A sequence parent requests only its
+// first incomplete child. Parallel parents request all incomplete children.
+priv fn start_tasks(tasks: Vec<std.json.Value>, mut done: Vec<bool>, mut started: Vec<bool>, mut jobs: Vec<TaskChild>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let active = Vec.filled(tasks.len(), false)
+    active[tasks.len() - 1] = true
+    let launch = Vec.filled(tasks.len(), false)
+    let i = tasks.len()
+    while i > 0 {
+        i -= 1
+        if !active[i] || done[i] || started[i] { continue }
+        let task = tasks[i]
+        let ready = true
+        for item in array(field(task, "dependencies")) {
+            let child = item.as_u64() ?? return "Invalid pre-launch task dependency"
+            if child >= i { return "Invalid pre-launch task order" }
+            if !done[child] {
+                active[child] = true
+                ready = false
+                if flag(task, "sequential") { break }
+            }
+        }
+        launch[i] = ready
+    }
+    for slot in 0..tasks.len() {
+        if !launch[slot] { continue }
+        let task = tasks[slot]
+        let command = field(task, "command")
+        if command.is_null() {
+            done[slot] = true
+            continue
+        }
+        let cmd = std.sys.command(string(command, "executable"))
+        cmd.args = task_args(command)
+        cmd.cwd = string(command, "cwd")
+        cmd.env = .Some(task_env_pairs(field(command, "env")))
+        let name = string(task, "label")
+        std.sys.Stdio.write_out("Running task '$name'\n") ?? return "Could not write task output"
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+        }) ?? return "Could not start preLaunchTask '$name'"
+        jobs.push_linear(TaskChild { index: slot, child: move child })
+        started[slot] = true
+    }
+    ""
+}
+
+priv fn execute_tasks(tasks: Vec<std.json.Value>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    if tasks.is_empty() || tasks.len() > 256 { return "Invalid pre-launch task plan" }
+    let done = Vec.filled(tasks.len(), false)
+    let started = Vec.filled(tasks.len(), false)
+    let jobs: Vec<TaskChild> = Vec.new_linear()
+    defer cancel_tasks(move jobs)
+    while !done[tasks.len() - 1] {
+        let status = poll_tasks(mut jobs, tasks, mut done)
+        if !status.is_empty() { return status }
+        let error = start_tasks(tasks, mut done, mut started, mut jobs)
+        if !error.is_empty() { return error }
+        if !jobs.is_empty_linear() { std.time.sleep(std.time.millis(15)) }
+    }
+    ""
+}
+
+pub fn run_tasks(path: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys } {
+    let data = take_task_plan(path)
+    let error = execute_tasks(array(field(data, "tasks")))
+    if !error.is_empty() {
+        std.sys.Stdio.eprintln("Error: $error")
+        return 1
+    }
+    let env = std.sys.Env.snapshot()
+    if field(data, "env") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let v = values[i].as_str() ?? return 1
+            env = std.sys.EnvMap.set(move env, keys[i], v) ?? return 1
+        }
+    }
+    let executable = string(data, "executable")
+    let argv: Vec<str> = [executable.clone()]
+    for arg in task_args(data) { argv.push(arg.clone()) }
+    std.sys.exec_replace(executable, argv, env) catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("Error: Could not start Flutter after preLaunchTask (errno $code)")
+            return 1
+        },
+    }
+    0
+}

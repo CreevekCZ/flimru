@@ -1,0 +1,121 @@
+namespace flimru
+
+priv fn custom_viewer() -> Viewer {
+    let v = Viewer.new(parse("{}"))
+    v.update_catalog(parse(r#"{"workspace":"/demo/flutter","configuration_source":"launch_file","devices":[{"id":"a","name":"Test phone","discovered":true,"platform":"ios","supported_modes":["debug"]}],"configurations":[{"index":1,"name":"Named debug","needs_device":true,"mode":"debug"}]}"#))
+    v.key(terminal.KEY_ENTER,0)
+    v.key('o',0)
+    v
+}
+
+priv fn draw_custom(s: Viewer) -> str {
+    let app = tui.TestApp.new<u8>(s.width.to_u16(),s.height.to_u16())
+    let _ = app.rt.render_with_canvas(0,{ mut v => v.canvas("flimru") },{ _,_,mut g => s.draw(mut g) })
+    app.rt.capture_text()
+}
+
+priv fn custom_start(mut s: Viewer) -> std.json.Value {
+    let queued = std.mem.take(mut s.pending)
+    assert queued.len() == 1 && string(queued[0],"action") == "destinations"
+    s.route_destinations(queued[0],list([]))
+    let start = std.mem.take(mut s.pending)
+    assert start.len() == 1 && string(start[0],"action") == "start"
+    start[0].clone()
+}
+
+test "Failed custom launch stays editable and never replaces a later named selection" {
+    let s = custom_viewer()
+    s.key('u',terminal.MOD_CTRL)
+    s.paste("lib/missing.dart")
+    s.key(terminal.KEY_ENTER,0)
+    let req = custom_start(mut s)
+    assert string(req,"entry") == "lib/missing.dart"
+    s.response(req,problem("Missing entry"))
+    assert s.modal == "custom"
+    assert draw_custom(s).contains("Missing entry")
+    assert s.entry == "lib/missing.dart"
+    s.key(terminal.KEY_ESCAPE,0)
+    s.key(terminal.KEY_ENTER,0)
+    let named = custom_start(mut s)
+    assert field(named,"entry").is_null()
+    assert string(named,"expected_config") == "Named debug"
+    assert number(named,"config_index") == 1
+}
+
+test "One-off form ignores hidden and modified submits, outside clicks and invalid launch files" {
+    let s = custom_viewer()
+    s.width = 120
+    let x = s.dialog_x()
+    let y = s.dialog_y()+7
+    for col in [0u64,x,x+1,x+13,x+14,x+27,s.width-1] {
+        s.mouse(terminal.MOUSE_PRESS,0,col,y)
+    }
+    assert s.pending.is_empty() && s.modal == "custom"
+    for mods in [terminal.MOD_CTRL,terminal.MOD_ALT,terminal.MOD_SHIFT] { s.key(terminal.KEY_ENTER,mods) }
+    assert s.pending.is_empty()
+    s.width = 33
+    s.key(terminal.KEY_ENTER,0)
+    s.width = 34
+    s.height = 11
+    s.key(terminal.KEY_ENTER,0)
+    assert s.pending.is_empty() && s.modal == "custom"
+    s.height = 12
+    let screen = draw_custom(s)
+    for label in ["Test phone","lib/main.dart","debug","Flavor","Enter run","Esc cancel"] { assert screen.contains(label) }
+    s.error = "Broken catalog"
+    s.key(terminal.KEY_ENTER,0)
+    assert s.pending.is_empty() && s.detail.contains("Repair")
+    s.error = ""
+    s.mouse(terminal.MOUSE_PRESS,0,s.dialog_x()+15,s.dialog_y()+7)
+    assert s.modal.is_empty() && !s.custom
+    s.key('o',0)
+    s.mouse(terminal.MOUSE_PRESS,0,s.dialog_x()+2,s.dialog_y()+7)
+    assert string(custom_start(mut s),"entry") == "lib/main.dart"
+}
+
+test "One-off input keeps separate rejection and insertion state for both fields" {
+    let s = custom_viewer()
+    s.key('u',terminal.MOD_CTRL)
+    s.paste("lib/界demo.dart")
+    s.key(terminal.KEY_HOME,0)
+    for _ in 0..4 { s.key(terminal.KEY_RIGHT,0) }
+    s.paste("\n")
+    s.key(terminal.KEY_TAB,0)
+    s.key(terminal.KEY_LEFT,0)
+    s.key(terminal.KEY_TAB,0)
+    s.paste("demo")
+    s.key(terminal.KEY_ENTER,0)
+    assert s.entry_rejected && s.pending.is_empty()
+    assert draw_custom(s).contains("Entry rejected")
+    s.paste("\r")
+    s.key(terminal.KEY_TAB,0)
+    s.key(terminal.KEY_DELETE,0)
+    assert s.entry == "lib/demo.dart"
+    assert s.flavor_rejected && !s.entry_rejected
+    s.key(terminal.KEY_ENTER,0)
+    assert s.pending.is_empty() && draw_custom(s).contains("Flavor rejected")
+    s.key(terminal.KEY_TAB,terminal.MOD_SHIFT)
+    s.key('u',terminal.MOD_CTRL)
+    assert draw_custom(s).contains("only supports debug")
+    s.key(terminal.KEY_TAB,terminal.MOD_SHIFT)
+    s.key(terminal.KEY_RIGHT,0)
+    s.key(terminal.KEY_ENTER,0)
+    let req = custom_start(mut s)
+    assert string(req,"entry") == "lib/demo.dart"
+    assert string(req,"mode") == "debug"
+}
+
+test "Empty catalog Enter opens one-off editor, destination cancellation discards it" {
+    let s = custom_viewer()
+    s.key(terminal.KEY_ESCAPE,0)
+    s.catalog = put(s.catalog,"configurations",list([]))
+    s.rebuild(false)
+    s.key(terminal.KEY_ENTER,0)
+    assert s.modal == "custom"
+    s.key(terminal.KEY_ENTER,0)
+    let queued = std.mem.take(mut s.pending)
+    s.route_destinations(queued[0],parse(r#"[{"name":"main","selector":"m"},{"name":"feature","selector":"f"}]"#))
+    assert s.is_tree() && s.custom && s.modal.is_empty()
+    s.key(terminal.KEY_ESCAPE,0)
+    assert s.page == "Configuration" && !s.custom && s.modal.is_empty()
+}

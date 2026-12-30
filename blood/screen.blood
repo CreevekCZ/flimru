@@ -1,0 +1,496 @@
+namespace flimru
+
+// The viewer owns presentation only. Closing the terminal leaves the owner's PTYs intact.
+pub struct Viewer {
+    opts: std.json.Value,
+    catalog: std.json.Value = .Null,
+    sessions: Vec<std.json.Value> = [],
+    rows: Vec<std.json.Value> = [],
+    chosen: Vec<str> = [],
+    pending: Vec<std.json.Value> = [],
+    current_tree: str = "",
+    page: str = "Devices",
+    parent: str = "Devices",
+    selected: u64 = 0,
+    selected_device: str = "",
+    selected_config: str = "",
+    ready: u64 = 0,
+    blocked: u64 = 0,
+    multi: bool = false,
+    incompatible: bool = false,
+    unavailable: bool = false,
+    filtering: bool = false,
+    filter_active: bool = false,
+    filter: str = "",
+    parent_filter: str = "",
+    parent_filtered: bool = false,
+    parent_selected: u64 = 0,
+    parent_required: bool = false,
+    parent_review: bool = false,
+    parent_editing: bool = false,
+    parent_scroll: u64 = 0,
+    toolbar: bool = false,
+    focus: u64 = 0,
+    menu: u64 = 0,
+    menu_over_details: bool = false,
+    modal: str = "",
+    message: str = "",
+    detail: str = "",
+    dialog_top: u64 = 0,
+    status: str = "",
+    last_op: str = "",
+    error: str = "",
+    exiting: bool = false,
+    quit: bool = false,
+    custom: bool = false,
+    config: std.json.Value = .Null,
+    insert_at: u64 = 0,
+    export_focus: u64 = 0,
+    export_root: str = "",
+    saving: bool = false,
+    clock: u64 = 0,
+    captured: u64 = 0,
+    sequence: u64 = 0,
+    source: std.json.Value = .Null,
+    confirm_over: str = "",
+    last_active: str = "",
+    live_before: bool = false,
+    custom_field: u64 = 0,
+    entry: str = "lib/main.dart",
+    entry_cursor: u64 = 0,
+    entry_rejected: bool = false,
+    mode: u64 = 0,
+    flavor: str = "",
+    flavor_cursor: u64 = 0,
+    flavor_rejected: bool = false,
+    id: str = "",
+    session: std.json.Value = .Null,
+    saved: Vec<std.json.Value> = [],
+    saved_index: u64 = 0,
+    saved_truncated: bool = false,
+    saved_buffer: str = "",
+    saved_lines: Vec<str> = [],
+    saved_summary: Vec<str> = [],
+    saved_error: str = "",
+    terminal: vt.Terminal,
+    version: u64 = 0,
+    received: bool = false,
+    plain: str = "",
+    offsets: Map<str,u64> = Map.new(),
+    pending_scroll: u64 = 0,
+    review: bool = false,
+    query: str = "",
+    editing: bool = false,
+    severity: u64 = 0,
+    snapshot: Vec<str> = [],
+    filtered: Vec<u64> = [],
+    matches: Vec<(u64,u64,u64)> = [],
+    capped: bool = false,
+    left: u64 = 0,
+    max_left: u64 = 0,
+    found: u64 = 0,
+    scroll: u64 = 0,
+    path: str = "",
+    copy: str = "",
+    selecting: bool = false,
+    dragging: bool = false,
+    drag_origin: Option<u64> = .None,
+    drag_moved: bool = false,
+    anchor: vt.AbsPoint = vt.AbsPoint { abs_row: 0, col: 0 },
+    cursor: vt.AbsPoint = vt.AbsPoint { abs_row: 0, col: 0 },
+    scroll_drag: bool = false,
+    edge: i64 = 0,
+    width: u64 = 80,
+    height: u64 = 24,
+    fence: bool = false,
+    config_required: bool = false,
+    init: bool = true,
+}
+
+pub fn Viewer.new(opts: std.json.Value) -> Viewer {
+    Viewer { opts: opts.clone(), multi: flag(opts, "multi"), terminal: vt.Terminal.new(15,77) }
+}
+
+pub fn Viewer.body(s: Viewer) -> u64 { std.num.max(1, s.height.saturating_sub(9)) }
+pub fn Viewer.columns(s: Viewer) -> u64 { std.num.max(1, s.width.saturating_sub(3)) }
+pub fn Viewer.picker_width(s: Viewer) -> u64 { if s.width >= 90 { s.width * 53 / 100 } else { s.width } }
+pub fn Viewer.visible(s: Viewer) -> u64 { std.num.max(1, s.body() / 2) }
+pub fn Viewer.first(s: Viewer) -> u64 { (s.selected + 1).saturating_sub(s.visible()) }
+pub fn Viewer.row(s: Viewer) -> std.json.Value { s.rows.get_cloned(s.selected) ?? .Null }
+pub fn Viewer.trees(s: Viewer) -> Vec<std.json.Value> { array(field(s.catalog, "worktrees")) }
+pub fn Viewer.is_console(s: Viewer) -> bool { s.page == "Console" || s.page == "Last console" }
+pub fn Viewer.is_tree(s: Viewer) -> bool { s.page == "Run in worktree" || s.page == "Switch catalog" }
+pub fn Viewer.live(s: Viewer) -> bool { !s.id.is_empty() && string(s.session, "state") != "ended" }
+pub fn Viewer.count(s: Viewer) -> u64 {
+    let n: u64 = 0
+    for run in s.sessions { if string(run, "state") != "ended" { n += 1 } }
+    n
+}
+
+pub fn Viewer.report(mut s: Viewer, msg: str) {
+    s.status = msg.clone()
+    s.last_op = msg.clone()
+    if s.message == "Latest operation outcome" && (s.modal == "details" || (s.modal == "actions" && s.menu_over_details)) {
+        s.detail = msg.clone()
+        s.dialog_top = 0
+    }
+}
+
+pub fn Viewer.explain(mut s: Viewer, title: str, text: str) {
+    s.modal = "details"
+    s.message = title.clone()
+    s.detail = text.clone()
+    s.dialog_top = 0
+}
+
+pub fn view_request(action: str) -> std.json.Value {
+    put(.Null,"action",.Str(action.clone()))
+}
+
+pub fn Viewer.routed(s: Viewer, action: str) -> std.json.Value {
+    let req = view_request(action)
+    if s.current_tree.is_empty() { req } else { put(req, "worktree", .Str(s.current_tree.clone())) }
+}
+
+pub fn Viewer.queue(mut s: Viewer, move req: std.json.Value) {
+    s.pending.push(move req)
+}
+
+@derive(Copy)
+pub enum ViewReload { Devices, Catalog, Manual }
+
+pub fn Viewer.reload(mut s: Viewer, source: ViewReload) {
+    let req = put(put(s.routed("targets"),"all",.Bool(true)),"show_incompatible",.Bool(true))
+    if !(source is .Devices) && field(s.catalog,"devices").is_array() { req = put(req,"cached_devices",field(s.catalog,"devices")) }
+    if source is .Manual { s.fence = true }
+    s.queue(move req)
+}
+
+pub fn Viewer.favorite(s: Viewer, id: str) -> bool {
+    for device in array(field(s.catalog,"favorites")) { if string(device,"id") == id { return true } }
+    false
+}
+
+pub fn Viewer.reason(s: Viewer, config: std.json.Value) -> str {
+    let reasons: Vec<str> = []
+    for d in array(field(config,"diagnostics")) { reasons.push(d.as_str() ?? "") }
+    if field(config,"valid").as_bool() != .Some(false) {
+        if s.chosen.len() > 1 && !flag(config,"needs_device") {
+            reasons.push("Device-less tests run once. Select a single target or Flutter tests (no device).")
+        }
+        for id in s.chosen {
+            for excluded in array(field(config,"unavailable_devices")) {
+                if excluded.as_str() != .Some(id.clone()) { continue }
+                let why = string(field(config,"device_reasons"),id)
+                if !why.is_empty() { reasons.push("$id: $why") }
+                else if !string(config,"device_id").is_empty() { reasons.push("deviceId · Requires ${string(config,"device_id")}") }
+                else { reasons.push("This target is unavailable for ${string(config,"mode")} mode on $id.") }
+            }
+        }
+    }
+    std.text.join(reasons, "\n")
+}
+
+// Bound the text before terminal wrapping without losing the source for --check.
+priv fn picker_excerpt(value: str, limit: u64) -> str {
+    let output = ""
+    let n: u64 = 0
+    for ch in value.chars() {
+        if n == limit {
+            output.push("… [shortened; --check for full text]")
+            break
+        }
+        let c: u32 = ch
+        if c < 32 || (c >= 127 && c <= 159) { output.push(" ") }
+        else { std.text.push_char(mut output,ch) }
+        n += 1
+    }
+    output
+}
+
+priv fn picker_warnings(mut lines: Vec<str>, heading: str, warnings: std.json.Value) {
+    if warnings.len() == 0 { return }
+    lines.push(heading.clone())
+    for i in 0..std.num.min(16,warnings.len()) {
+        let v = warnings.at(i) ?? .Null
+        lines.push(picker_excerpt(v.as_str() ?? "",512))
+    }
+    if warnings.len() > 16 { lines.push("${warnings.len()-16} more warnings; use --check for full output.") }
+}
+
+pub fn Viewer.configuration_details(s: Viewer) -> str {
+    let lines: Vec<str> = []
+    let row = s.row()
+    if !s.error.is_empty() {
+        lines.push("Configuration reload error: ${s.error}")
+        lines.push("Using the last good catalog. Correct the file; reload retries automatically.")
+        lines.push("")
+    }
+    if s.config_required && !s.rows.is_empty() {
+        lines.push("Select a configuration to see details.")
+    } else if !row.is_null() {
+        lines.push(picker_excerpt(string(row,"name"),256))
+        let reason = s.reason(row)
+        if reason.is_empty() && !s.chosen.is_empty() { lines.push("Ready to run on the selected target(s).") }
+        for text in reason.lines() { lines.push(picker_excerpt(text,512)) }
+        picker_warnings(mut lines,"Configuration warnings:",field(row,"warnings"))
+        if s.chosen.is_empty() { lines.push("Select a target to assess device compatibility and enable Run.") }
+    } else if field(s.catalog,"configurations").len() == 0 {
+        if string(s.catalog,"configuration_source") == "custom_only" {
+            lines.push("No lib/main.dart. Choose a device, then press o to run a different Dart entry point.")
+        } else { lines.push("This configurations array is empty. Add a Dart launch configuration, then reload.") }
+    } else {
+        lines.push("No visible configurations. Clear the filter or show unavailable entries.")
+        lines.push("Catalog: ${s.ready} ready / ${s.blocked} blocked. Select an entry to inspect its reasons and warnings.")
+    }
+    if string(s.catalog,"configuration_source") != "launch_file" && s.error.is_empty() {
+        lines.push("For best results, add .vscode/launch.json with this project's launch configurations. Press r to reload.")
+    }
+    picker_warnings(mut lines,"File warnings:",field(s.catalog,"file_warnings"))
+    std.text.join(lines,"\n")
+}
+
+pub fn Viewer.show_diagnostics(mut s: Viewer) {
+    s.explain("Configuration Diagnostics",s.configuration_details())
+    // Refresh the assessment after an external repair, while keeping Enter
+    // inside the explanation. Only a separate, later Run can start a process.
+    if s.error.is_empty() && field(s.catalog,"revision").is_str() { s.reload(.Catalog) }
+}
+
+pub fn Viewer.rebuild(mut s: Viewer, preserve: bool) {
+    let old = s.row()
+    let old_name = string(old,"name")
+    let old_id = string(old,"id")
+    let old_key = if s.page == "Devices" { old_id } else { old_name }
+    // A name like "Release" from launch.json must never change the default
+    // build mode when entering the built-in picker. Keep deliberate movement
+    // within an open picker when the device list refreshes.
+    let wanted = if preserve && !old_key.is_empty() { old_key }
+        else if s.page == "Devices" { s.selected_device.clone() }
+        else if string(s.catalog,"configuration_source") == "launch_file" { s.selected_config.clone() }
+        else { "" }
+    let values = match s.page {
+        "Devices" => array(field(s.catalog,"devices")),
+        "Configuration" | "Diagnostics" => array(field(s.catalog,"configurations")),
+        "Saved runs" => s.saved.clone(),
+        _ => s.trees(),
+    }
+    let query = std.text.lower(s.filter)
+    s.selected = 0
+    s.rows.clear()
+    s.ready = 0
+    s.blocked = 0
+    let retained: u64 = 0
+    for row in values {
+        let name = string(row,"name")
+        let id = string(row,"id")
+        let label = if s.page == "Devices" { "$name $id ${string(row,"platform")}" } else { name.clone() }
+        if s.page == "Devices" && !s.incompatible && field(row,"platform_compatible").as_bool() == .Some(false) { continue }
+        if s.page == "Configuration" || s.page == "Diagnostics" {
+            if s.chosen.is_empty() || !s.reason(row).is_empty() {
+                s.blocked += 1
+                if !s.unavailable { continue }
+            } else { s.ready += 1 }
+        }
+        if !query.is_empty() && !std.text.lower(label).contains(query) &&
+            !(s.is_tree() && std.text.lower(string(row,"root")).contains(query)) { continue }
+        if !wanted.is_empty() && ((s.page == "Devices" && id == wanted) || (s.page != "Devices" && name == wanted)) {
+            s.selected = s.rows.len()
+            retained += 1
+        }
+        s.rows.push(row.clone())
+    }
+    if preserve && s.page == "Configuration" && !old_key.is_empty() && retained != 1 { s.config_required = true }
+    if s.config_required { s.status = "Select a configuration to run" }
+}
+
+pub fn Viewer.goto(mut s: Viewer, page: str) {
+    if page == "Switch catalog" || page == "Run in worktree" || (page == "Saved runs" && s.page != "Saved run") {
+        s.parent_selected = s.selected
+        s.parent_filter = s.filter.clone()
+        s.parent_filtered = s.filter_active
+        s.parent_required = s.config_required
+        s.parent_review = s.review
+        s.parent_editing = s.editing
+        s.parent_scroll = s.scroll
+    }
+    // A one-off launch can cross the destination picker, but never a later named selection.
+    if page != "Run in worktree" { s.custom = false }
+    s.page = page.clone()
+    s.modal = ""
+    s.filter = ""
+    s.filter_active = false
+    s.filtering = false
+    s.toolbar = false
+    s.focus = 0
+    s.review = false
+    s.editing = false
+    s.config_required = false
+    s.status = ""
+    s.scroll = 0
+    s.clear_selection()
+    if !s.is_console() { s.rebuild(false) }
+}
+
+pub fn Viewer.update_catalog(mut s: Viewer, value: std.json.Value) {
+    let inspecting = s.modal == "details" && s.message == "Configuration Diagnostics"
+    if !string(value,"error").is_empty() {
+        s.error = string(value,"error")
+        s.report("Reload failed: ${s.error} · keeping last good catalog")
+        if inspecting { s.detail = s.configuration_details() }
+        return
+    }
+    let changed = !s.init && (field(s.catalog,"revision") != field(value,"revision") || !s.error.is_empty())
+    s.error = ""
+    s.catalog = value.clone()
+    if value.get_view("last_config").is_some() { s.selected_config = string(value,"last_config") }
+    if s.init {
+        s.selected_device = string(value,"last_device")
+        if s.page == "Devices" && string(value,"configuration_source") == "launch_file" {
+            let blocked = for row in array(field(value,"configurations")) {
+                if field(row,"diagnostics").len() == 0 { break false }
+            } else { true }
+            if blocked {
+                s.page = "Configuration"
+                s.unavailable = true
+                s.status = "Configuration diagnostics · i explains · u hides unavailable."
+            }
+        }
+    }
+    if !s.is_console() && !s.is_history() { s.rebuild(!s.init) }
+    if changed || s.fence {
+        let prompt = if s.config_required { "Select a configuration to run" } else { "Future launches only." }
+        s.report("Launch configurations reloaded. $prompt")
+    } else if s.config_required { s.status = "Select a configuration to run" }
+    if inspecting {
+        s.detail = s.configuration_details()
+        s.dialog_top = std.num.min(s.dialog_top,s.dialog_lines().len().saturating_sub(s.menu_height()))
+    }
+    s.init = false
+}
+
+pub fn Viewer.open_console(mut s: Viewer, run: std.json.Value) {
+    if run.is_null() { return }
+    s.clear_selection()
+    if !s.id.is_empty() { s.offsets.insert(s.id.clone(),s.terminal.viewport_offset()) }
+    s.id = string(run,"id")
+    s.session = run.clone()
+    s.pending_scroll = s.offsets.get(s.id) ?? 0
+    s.version = 0
+    s.received = false
+    s.plain = ""
+    s.terminal = vt.Terminal.new(s.body(),s.columns())
+    if string(run,"state") == "ended" && s.sessions.len() == 1 { s.goto("Last console") } else { s.goto("Console") }
+}
+
+pub fn Viewer.update_sessions(mut s: Viewer, value: std.json.Value) {
+    let old_n = s.sessions.len()
+    let was_live = s.live()
+    let old_index: u64 = 0
+    for i in 0..old_n { if string(s.sessions[i],"id") == s.id { old_index = i } }
+    let runs = array(field(value,"sessions"))
+    let newest = runs.get_cloned(runs.len().saturating_sub(1)) ?? .Null
+    let previous_last = s.sessions.get_cloned(old_n.saturating_sub(1)) ?? .Null
+    let active = string(value,"active")
+    s.sessions = runs
+    if !newest.is_null() && string(newest,"state") != "ended" && string(newest,"id") != string(previous_last,"id") && s.modal.is_empty() && !s.review {
+        // A start through CLI or MCP chooses the new run. Keep the first device of a local batch.
+        if !active.is_empty() && active != s.id {
+            for i in 0..s.sessions.len() {
+                if string(s.sessions[i],"id") == active { s.pick_tab(i); return }
+            }
+        }
+        if !s.is_console() { s.open_console(newest); return }
+    }
+    if s.id.is_empty() { return }
+    for run in s.sessions {
+        if string(run,"id") == s.id {
+            s.session = run.clone()
+            if s.is_console() && was_live && !s.live() && s.sessions.len() == 1 && !s.multi && !s.review && s.modal.is_empty() {
+                s.goto("Devices")
+                let summary = string(run,"error_summary")
+                s.status = if summary.is_empty() { "Session ended (${string(run,"outcome")})." } else { "Failed: $summary" }
+            }
+            return
+        }
+    }
+    s.id = ""
+    if s.is_console() {
+        if s.sessions.is_empty() { s.goto("Devices") }
+        else { s.open_console(s.sessions[std.num.min(old_index,s.sessions.len()-1)].clone()) }
+        if s.last_op.starts_with("Closed ") { s.status = s.last_op.clone() }
+    }
+}
+
+pub fn Viewer.response(mut s: Viewer, req: std.json.Value, value: std.json.Value) {
+    let action = string(req,"action")
+    if action == "targets" { s.update_catalog(value); return }
+    if action == "start" && s.custom && s.page == "Configuration" && !string(value,"error").is_empty() {
+        s.modal = "custom"
+        s.detail = string(value,"error")
+        return
+    }
+    if action != "history" && !string(value,"error").is_empty() { s.report(string(value,"error")); return }
+    match action {
+        "sessions" => s.update_sessions(value),
+        "start" => {
+            if !s.custom && field(value,"workspace") == field(s.catalog,"workspace") {
+                s.selected_config = string(value,"configuration")
+            }
+            s.custom = false
+            s.open_console(value)
+            s.queue(view_request("sessions"))
+        },
+        "favorite" => {
+            let device = field(req,"device")
+            let verb = if s.favorite(string(device,"id")) { "removed from" } else { "added to" }
+            s.report("${string(device,"name")} $verb favorites.")
+            s.reload(.Catalog)
+        },
+        "close" => {
+            s.report(if s.page == "Last console" { "Closed saved console." } else { "Closed ended session." })
+            s.queue(view_request("sessions"))
+        },
+        "history" => {
+            s.saved_error = string(value,"error")
+            if string(req,"id").is_empty() {
+                s.saved = array(field(value,"runs"))
+                s.parent = s.page.clone()
+                s.goto("Saved runs")
+            } else if s.saved_error.is_empty() && s.page == "Saved runs" {
+                if number(req,"cursor") == 0 {
+                    s.saved_index = s.selected
+                    s.saved_truncated = flag(field(value,"entry"),"truncated")
+                    s.saved_summary = string(field(value,"entry"),"error_summary").lines()
+                    s.saved_buffer = ""
+                }
+                s.saved_buffer.push(string(value,"text"))
+                let cursor = number(value,"cursor")
+                if cursor < number(value,"end_cursor") && cursor > number(req,"cursor") && s.saved_buffer.len() < 262144 {
+                    s.queue(put(req,"cursor",.from_u64(cursor)))
+                } else {
+                    s.saved_lines = s.saved_buffer.lines()
+                    s.saved_buffer = ""
+                    s.goto("Saved run")
+                }
+            }
+        },
+        "control" => {
+            s.report(string(value,"message"))
+            if field(value,"session").is_object() && string(req,"id") == s.id { s.session = field(value,"session") }
+        },
+        "screen" => {
+            if field(value,"text").is_str() {
+                let t = vt.Terminal.new(s.body(),s.columns())
+                t.feed_str(string(value,"text"))
+                let offset = if s.received { s.terminal.viewport_offset() } else { s.pending_scroll }
+                t.scroll(.Delta(offset.to_i64()))
+                s.terminal = move t
+                s.plain = string(value,"plain")
+                s.version = number(value,"version")
+                s.received = true
+            }
+        },
+        _ => {}
+    }
+}

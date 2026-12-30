@@ -1,0 +1,231 @@
+namespace flimru
+
+// Severity is anchored to the prefix. Ordinary text containing "error" stays plain.
+priv fn view_level(kind: str) -> u64 {
+    match std.text.lower(kind.trim()) {
+        "error" | "fatal" | "severe" | "shout" => 1,
+        "warning" | "warn" => 2,
+        "info" => 3,
+        "debug" | "trace" | "fine" | "finer" | "finest" => 4,
+        "config" => 5,
+        "success" => 6,
+        _ => 0
+    }
+}
+
+pub fn view_severity(line: str) -> u64 {
+    let v = std.text.trim_start(line)
+    let transport: u64 = 0
+    if v.starts_with("flutter:") { v = std.text.trim_start(v[8..v.len()]) }
+    else if (try v.find(":")) is .Ok(i) {
+        if i > 2 && i <= 128 && v.byte(1) == 47 {
+            transport = match v.byte(0) {
+                69 | 70 => 1, 87 => 2, 73 | 105 => 3, 68 | 86 => 4, _ => 0
+            }
+            if transport > 0 { v = std.text.trim_start(v[i+1..v.len()]) }
+        }
+    }
+    for _ in 0..4 {
+        if !v.starts_with("[") { break }
+        let .Ok(end) = try v.find("]") else { break }
+        let level = view_level(v[1..end])
+        if level != 0 { return level }
+        v = std.text.trim_start(v[end+1..v.len()])
+    }
+    if (try v.find(":")) is .Ok(i) {
+        let level = view_level(v[0..i])
+        if level > 0 { return level }
+    }
+    if v.starts_with("═") && v.contains("╡ EXCEPTION CAUGHT BY") { return 1 }
+    transport
+}
+
+pub fn Viewer.clear_selection(mut s: Viewer) {
+    s.terminal.clear_selection()
+    // Scrolling during a drag belongs to the frozen selection. Restore
+    // the underlying console's previous offset, including follow mode.
+    if s.drag_origin is .Some(offset) {
+        s.terminal.scroll(.Bottom)
+        s.terminal.scroll(.Delta(offset.to_i64()))
+        s.drag_origin = .None
+    }
+    s.selecting = false
+    s.dragging = false
+    s.drag_moved = false
+    s.edge = 0
+}
+
+pub fn Viewer.point(s: Viewer, x: u64, y: u64) -> vt.AbsPoint {
+    let col = std.num.min(s.columns()-1,x)
+    let row = std.num.min(s.body()-1,y)
+    if s.terminal.cell(row,col).width() is .WideTail { col = col.saturating_sub(1) }
+    vt.AbsPoint.new(s.terminal.scrollback_len().saturating_sub(s.terminal.viewport_offset())+row,col)
+}
+
+pub fn Viewer.mark(mut s: Viewer, p: vt.AbsPoint, extend: bool) {
+    if !extend { s.anchor = p }
+    s.cursor = p
+    if s.dragging && s.cursor != s.anchor { s.drag_moved = true }
+    s.terminal.set_selection(vt.Selection { anchor: s.anchor, focus: p, kind: .Char })
+}
+
+pub fn Viewer.take_copy(mut s: Viewer) {
+    let selected = s.terminal.selected_text()
+    if selected.len() > 131072 { s.report("Selection exceeds 128 KiB.") }
+    else { s.copy = selected }
+    s.dragging = false
+    s.selecting = false
+    s.edge = 0
+}
+
+pub fn Viewer.step_cursor(mut s: Viewer, key: u32, extend: bool) {
+    let p = s.cursor
+    let first = s.point(0,0).abs_row
+    let last = s.point(0,s.body()-1).abs_row
+    if key == terminal.KEY_HOME { p.col = 0 }
+    if key == terminal.KEY_END { p.col = s.columns()-1 }
+    if key == terminal.KEY_LEFT { p.col = p.col.saturating_sub(1) }
+    if key == terminal.KEY_RIGHT { p.col = std.num.min(p.col+1,s.columns()-1) }
+    if key == terminal.KEY_UP { p.abs_row = std.num.max(first,p.abs_row.saturating_sub(1)) }
+    if key == terminal.KEY_DOWN { p.abs_row = std.num.min(p.abs_row+1,last) }
+    if s.terminal.cell(p.abs_row-first,p.col).width() is .WideTail {
+        if key == terminal.KEY_RIGHT && p.col+1 < s.columns() { p.col += 1 }
+        else { p.col = p.col.saturating_sub(1) }
+    }
+    s.mark(p,extend)
+}
+
+pub fn Viewer.severity_name(s: Viewer) -> str {
+    match s.severity { 1 => "Errors", 2 => "Warnings", 3 => "Errors + warnings", _ => "All" }
+}
+
+pub fn Viewer.search(mut s: Viewer) {
+    s.filtered.clear()
+    s.matches.clear()
+    s.found = 0
+    s.scroll = 0
+    s.capped = false
+    s.left = 0
+    s.max_left = 0
+    // Unicode simple lowercase misses U+0130's two-scalar expansion. Map
+    // folded hits back to original UTF-8 bytes with a rolling KMP window.
+    let pattern: Vec<u32> = []
+    let positions: Vec<u64> = []
+    let prefix: Vec<u64> = []
+    for c in std.text.lower(s.query.replace("İ","i̇")).chars() {
+        let i = pattern.len()
+        let j: u64 = if i == 0 { 0 } else { prefix[i-1] }
+        while j > 0 && pattern[j] != c { j = prefix[j-1] }
+        if i > 0 && pattern[j] == c { j += 1 }
+        let cp: u32 = c
+        pattern.push(cp)
+        prefix.push(j)
+        positions.push(0)
+    }
+    for i in 0..s.snapshot.len() {
+        let line = s.snapshot[i]
+        let level = if s.severity == 0 { 0u64 } else { view_severity(line) }
+        if s.severity == 3 {
+            if level != 1 && level != 2 { continue }
+        } else if s.severity != 0 && s.severity != level { continue }
+        let row = s.filtered.len()
+        s.filtered.push(i)
+        s.max_left = std.num.max(s.max_left,view_width(line).saturating_sub(s.columns()))
+        if pattern.is_empty() || s.capped { continue }
+        let bytes: u64 = 0
+        let head: u64 = 0
+        let matched: u64 = 0
+        for c in line.chars() {
+            let end = bytes + std.text.scalar_len(line.byte(bytes))
+            let count: u64 = if c == 304 { 2 } else { 1 }
+            for part in 0..count {
+                let folded: u32 = if part == 1 { 775 } else { std.text.lower_char(c) }
+                positions[head] = bytes
+                head = (head+1)%pattern.len()
+                while matched > 0 && pattern[matched] != folded { matched = prefix[matched-1] }
+                if pattern[matched] == folded { matched += 1 }
+                if matched == pattern.len() {
+                    let hit = (row,positions[head],end)
+                    if s.matches.is_empty() || s.matches[s.matches.len()-1] != hit {
+                        if s.matches.len() == 10000 { s.capped = true; break }
+                        s.matches.push(hit)
+                    }
+                    matched = prefix[matched-1]
+                }
+            }
+            if s.capped { break }
+            bytes = end
+        }
+    }
+    s.show_match()
+}
+
+pub fn Viewer.show_match(mut s: Viewer) {
+    if s.found >= s.matches.len() { return }
+    let (row,hit,_) = s.matches[s.found]
+    s.scroll = std.num.min(s.filtered.len().saturating_sub(s.body()),row.saturating_sub(s.body()/2))
+    let line = s.snapshot[s.filtered[row]]
+    let byte = line.floor_char_boundary(std.num.min(hit,line.len()))
+    let col = view_width(line[0..byte])
+    s.left = std.num.min(s.max_left,col.saturating_sub(s.columns()/2))
+}
+
+pub fn Viewer.capture(mut s: Viewer) {
+    s.clear_selection()
+    s.freeze_source()
+    s.snapshot = s.plain.lines()
+    s.review = true
+    s.search()
+}
+
+pub fn Viewer.send(mut s: Viewer, text: str) {
+    if s.live() && !text.is_empty() {
+        let req = put(view_request("input"), "id", .Str(s.id.clone()))
+        s.queue(put(req, "text", .Str(text.clone())))
+    }
+}
+
+pub fn Viewer.control(mut s: Viewer, id: str, action: str) {
+    let req = put(put(view_request("control"),"id",.Str(id.clone())), "control", .Str(action.clone()))
+    for run in s.sessions {
+        if string(run,"id") == id && action == "stop" && string(run,"state") == "stopping" {
+            req = put(req,"force",.Bool(true))
+        }
+    }
+    s.queue(move req)
+}
+
+pub fn Viewer.eligible(s: Viewer, action: str) -> u64 {
+    let total: u64 = 0
+    for run in s.sessions {
+        if string(run,"state") == "running" && field(field(run,"controls"), action).is_null() { total += 1 }
+    }
+    total
+}
+
+pub fn Viewer.batch(mut s: Viewer, action: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let sent: u64 = 0
+    let failed: u64 = 0
+    let skipped: u64 = 0
+    let lines: str = ""
+    for run in s.sessions {
+        let id = string(run,"id")
+        let name = string(field(run,"device"),"name")
+        let reason = string(field(run,"controls"),action)
+        if !reason.is_empty() || string(run,"state") != "running" {
+            skipped += 1
+            lines.push("\n$name · skipped · $reason")
+            continue
+        }
+        let req = put(put(view_request("control"),"id",.Str(id)), "control", .Str(action.clone()))
+        let reply = dispatch(s.opts,req)
+        if !string(reply,"error").is_empty() {
+            failed += 1
+            lines.push("\n$name · failed · ${string(reply,"error")}")
+        } else {
+            sent += 1
+            lines.push("\n$name · requested")
+        }
+    }
+    s.explain("Hot $action delivery report","Requested/queued: $sent\nSkipped: $skipped · Failed: $failed\nFlutter completion is unconfirmed.\n$lines")
+}

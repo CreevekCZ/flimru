@@ -1,0 +1,21 @@
+Package {
+    name: "flimru"
+    version: "0.3.1"
+    toolchain: "0.0.26"
+    entry: "flimru.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "pty", source: .Blood, allow_ffi: true },
+        Dep { name: "vt", source: .Blood },
+        Dep { name: "yaml", source: .Blood },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] },
+        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
+    ]
+}

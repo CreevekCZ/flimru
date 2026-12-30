@@ -1,0 +1,183 @@
+namespace flimru
+
+// The service address contains a capability. Keep it in the private owner
+// and never send it back in a status label or an error.
+pub fn capture_service(p: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    if !flag(p,"animation") { return p.clone() }
+    let args = array(field(p,"args"))
+    let position = args.len()
+    for i in 0..args.len() {
+        let v = args[i].as_str() ?? ""
+        if v == "--" { position = i; break }
+        if v == "--vmservice-out-file" || v.starts_with("--vmservice-out-file=") { return p.clone() }
+    }
+    let seed = std.sys.Fs.temp_seed("vm-service")
+    let dir = std.path.join(std.sys.temp_dir(),"flimru-vm-service-${seed.0}-${seed.1}")
+    std.sys.Fs.create_dir_mode(dir,448) ?? return problem("Could not create a private VM service directory")
+    let file = "$dir/service-uri"
+    let argv: Vec<std.json.Value> = []
+    for i in 0..=args.len() {
+        if i == position { argv.push(.Str("--vmservice-out-file=$file")) }
+        if i < args.len() { argv.push(args[i].clone()) }
+    }
+    put(put(p,"vm_file",.Str(file)),"args",list(argv))
+}
+
+priv fn local_service(value: str) -> str {
+    let url = std.url.parse(value) ?? return ""
+    if (url.scheme != "http" && url.scheme != "ws") || !url.userinfo.is_empty()
+        || url.query.is_some() || url.fragment.is_some() { return "" }
+    let .Some(port) = url.port else { return "" }
+    let host = if url.host == "localhost" { "127.0.0.1" } else { url.host.clone() }
+    if host != "[::1]" && !host.starts_with("127.") { return "" }
+    if host.starts_with("127.") {
+        let octets = host.split(".")
+        if octets.len() != 4 { return "" }
+        for item in octets {
+            if (std.num.parse_u64(item) ?? 256) > 255 { return "" }
+        }
+    }
+    let path = url.path.clone()
+    while path.ends_with("/") { path = path[0..path.len()-1].clone() }
+    if path.ends_with("/ws") { path = path[0..path.len()-3].clone() }
+    "http://$host:$port$path/"
+}
+
+priv fn reported_service(text: str) -> str {
+    let last = ""
+    for line in text.lines() {
+        for marker in ["is available at:", "Debug service listening on ", "The Dart VM service is listening on ", "Connecting to VM Service at "] {
+            if marker == "is available at:" && !line.contains("A Dart VM Service on ") { continue }
+            let at = line.find(marker) ?? continue
+            let tail = line[at+marker.len()..line.len()].trim()
+            if tail.is_empty() { continue }
+            let endpoint = local_service(tail.split(" ")[0].split("\t")[0])
+            if !endpoint.is_empty() { last = endpoint }
+        }
+    }
+    last
+}
+
+priv fn vm_get(path: str) -> std.json.Value needs { http.Client } {
+    let query = http.ClientRequest.get(path)
+        .with_timeout(http.ClientTimeout { total_ms: 800 })
+        .with_max_response_bytes(1048576)
+    let reply = http.Client.execute(query) ?? return .Null
+    if reply.status != 200 { return .Null }
+    reply.json<std.json.Value>() ?? .Null
+}
+
+priv fn dilation(reply: std.json.Value) -> f64 {
+    let v = field(field(reply,"result"),"timeDilation")
+    let n = v.as_f64() ?? (std.num.parse_f64(v.as_str() ?? "") ?? 0.0)
+    if n > 0.0 && std.f64.is_finite(n) { n } else { 0.0 }
+}
+
+priv fn waiting(vm: std.json.Value, state: str) -> std.json.Value {
+    put(put(vm,"confirmed",.Bool(false)),"label",.Str("Animations: $state"))
+}
+
+priv fn factor_label(v: f64) -> str {
+    let raw = std.json.Value.from_f64(v).encode()
+    if raw.ends_with(".0") { raw[0..raw.len()-2].clone() } else { raw.clone() }
+}
+
+pub fn vm_update(p: std.json.Value, previous: std.json.Value, reported: str, command: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    if !flag(p,"animation") { return waiting(.Null,"unavailable") }
+    let vm = put(previous,"error",.Null)
+    let file = string(p,"vm_file")
+    let endpoint = string(previous,"endpoint")
+    let printed = local_service(reported)
+    if !printed.is_empty() && printed != string(previous,"printed") {
+        endpoint = printed.clone()
+        vm = put(vm,"printed",.Str(printed.clone()))
+    }
+    if !file.is_empty() {
+        if (try std.sys.Fs.read_regular_bounded_nofollow(file,16384)) is .Ok(bytes) {
+            let from_file = local_service((bytes.to_str() ?? "").trim())
+            if !from_file.is_empty() && from_file != string(previous,"file") {
+                endpoint = from_file.clone()
+                vm = put(vm,"file",.Str(from_file.clone()))
+            }
+        }
+    }
+    if endpoint.is_empty() { return waiting(vm,"waiting") }
+    let old = string(previous,"isolate")
+    let preferred = field(previous,"factor").as_f64() ?? 0.0
+    let restoring = flag(previous,"restarting") || endpoint != string(previous,"endpoint")
+    vm = put(vm,"endpoint",.Str(endpoint.clone()))
+    let deadline = std.sys.Clock.now() + 1200000000
+    let root = vm_get("${endpoint}getVM")
+    let isolates = field(field(root,"result"),"isolates")
+    if !isolates.is_array() {
+        return waiting(put(vm,"restarting",.Bool(true)),"disconnected")
+    }
+    for i in 0..std.num.min(isolates.len(),32) {
+        if std.sys.Clock.now() >= deadline { break }
+        let id = string(isolates.at(i) ?? .Null,"id")
+        if id.is_empty() { continue }
+        let query = "${endpoint}ext.flutter.timeDilation?isolateId="
+        std.url.encode_component(mut query,id)
+        let reply = vm_get(query)
+        let current = dilation(reply)
+        if current == 0.0 { continue }
+        let normal = current > 0.999 && current < 1.001
+        let target = if command == "toggle-animations" {
+            if normal { 5.0 } else { 1.0 }
+        } else if (restoring || id != old) && preferred > 0.0 { preferred }
+        else { current }
+        vm = put(vm,"factor",.from_f64(target))
+        if current < target-0.001 || current > target+0.001 {
+            let factor = factor_label(target)
+            let arg = if factor.contains(".") { factor.clone() } else { "$factor.0" }
+            if std.sys.Clock.now() >= deadline { return waiting(put(vm,"restarting",.Bool(true)),"restoring $factor×…") }
+            let actual = dilation(vm_get("$query&timeDilation=$arg"))
+            if actual < target-0.001 || actual > target+0.001 {
+                return waiting(put(vm,"restarting",.Bool(true)),"restoring $factor×…")
+            }
+        }
+        let label = if target > 0.999 && target < 1.001 { "normal" }
+            else if target < 1.0 { "${factor_label(1.0/target)}× faster" }
+            else { "${factor_label(target)}× slower" }
+        vm = put(vm,"isolate",.Str(id.clone()))
+        vm = put(vm,"restarting",.Bool(false))
+        return put(waiting(vm,label),"confirmed",.Bool(true))
+    }
+    if preferred > 0.0 {
+        return waiting(put(vm,"restarting",.Bool(true)),"restoring ${factor_label(preferred)}×…")
+    }
+    waiting(vm,"unavailable")
+}
+
+test "VM discovery is limited to loopback services" {
+    assert local_service("ws://127.0.0.1:8123/key/ws") == "http://127.0.0.1:8123/key/"
+    assert local_service("http://127.example.org:8123/key/").is_empty()
+    assert local_service("http://127.0.0.1:8123/?uri=secret").is_empty()
+    assert local_service("http://user@localhost:8123/").is_empty()
+    assert reported_service("A Dart VM Service on Test is available at: http://localhost:9001/abc/\n") == "http://127.0.0.1:9001/abc/"
+}
+
+test "VM reports survive chunked ANSI, CR overwrites, invalid messages and new lines" {
+    let t = Transcript { watch_vm: true }
+    let _ = t.feed("DevTools at http://127.0.0.1:8181/?uri=secret\nA Dart VM Ser", false)
+    assert t.service.is_empty()
+    let _ = t.feed("vice on Test is available at: \x1b[32mws://127.0.0.1:8181/aCode=/ws\x1b[", false)
+    assert t.service.is_empty()
+    let _ = t.feed("0m\r", false)
+    assert t.service == "http://127.0.0.1:8181/aCode=/"
+    let _ = t.feed("Connecting to VM Service at http://example.com:9123/x\n", false)
+    assert t.service == "http://127.0.0.1:8181/aCode=/"
+    let _ = t.feed("The Dart VM service is listening on http://[::1]:8181/auth/\tprobe\n", false)
+    assert t.service == "http://[::1]:8181/auth/"
+    let _ = t.feed("Performing hot restart...\r", false)
+    assert t.restart_notice == "restarting"
+    let _ = t.feed("Restarted application in 345ms.\n", true)
+    assert t.restart_notice == "restarted"
+}
+
+test "VM factor must be positive and finite" {
+    assert dilation(parse(r#"{"result":{"timeDilation":"NaN"}}"#)) == 0.0
+    assert dilation(parse(r#"{"result":{"timeDilation":0}}"#)) == 0.0
+    assert dilation(parse(r#"{"result":{"timeDilation":"5.0"}}"#)) == 5.0
+    assert dilation(parse("{}")) == 0.0
+}

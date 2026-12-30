@@ -1,0 +1,400 @@
+namespace flimru
+
+pub fn state_path(opts: std.json.Value) -> str needs { std.sys.Fs, std.sys.Env } {
+    let path = string(opts, "state")
+    if !path.is_empty() {
+        if path.starts_with("/") { return path.clone() }
+        return std.path.join(std.sys.Fs.resolve(".") ?? ".",path)
+    }
+    default_state_path(std.os.macos())
+}
+
+priv fn default_state_path(mac: bool) -> str needs { std.sys.Env } {
+    if mac {
+        let home = std.sys.Env.var_non_empty("HOME") ?? return ""
+        return "$home/Library/Application Support/dev.flutter-run-tui.flutter-run-tui/state.json"
+    }
+    // Like directories::ProjectDirs on Linux, only honor absolute XDG paths.
+    let config = std.sys.config_dir_for(.Posix) ?? return ""
+    std.path.join(config,"flutter-run-tui/state.json")
+}
+
+test "Linux settings ignore relative XDG paths and keep absolute overrides" {
+    provide { std.sys.Env.Test } {
+        assert default_state_path(false).is_empty()
+        std.sys.Env.Test.set("HOME","/home/test")
+        for value in ["","relative","../settings"] {
+            std.sys.Env.Test.set("XDG_CONFIG_HOME",value)
+            assert default_state_path(false) == "/home/test/.config/flutter-run-tui/state.json"
+        }
+        std.sys.Env.Test.set("XDG_CONFIG_HOME","/test/config")
+        assert default_state_path(false) == "/test/config/flutter-run-tui/state.json"
+        assert default_state_path(true) == "/home/test/Library/Application Support/dev.flutter-run-tui.flutter-run-tui/state.json"
+        std.sys.Env.Test.unset("HOME")
+        assert default_state_path(false) == "/test/config/flutter-run-tui/state.json"
+    }
+}
+
+pub fn load_state(path: str) -> std.json.Value needs { std.sys.Fs } {
+    if path.is_empty() { return problem("Could not determine settings location") }
+    if path_absent(path) { return parse("{\"favorites\":[]}") }
+    let data = std.sys.Fs.read_regular_bounded(path, 4194304) ?? return problem("Failed to read state file $path")
+    let state = std.json.Value.parse_bytes(data.view_of()) ?? return problem("Failed to parse state file $path")
+    if !state.is_object() || (state.get_view("favorites").is_some() && !field(state, "favorites").is_array()) {
+        return problem("Invalid favorites file")
+    }
+    for row in array(field(state, "favorites")) {
+        for key in ["name","platform","id"] {
+            if !field(row,key).is_str() { return problem("Invalid saved device") }
+        }
+    }
+    for key in ["last_device","last_config"] {
+        let v = field(state, key)
+        if !v.is_null() && !v.is_str() { return problem("Invalid saved selection") }
+    }
+    state
+}
+
+pub fn save_selection(requested: str, req: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } {
+    let path = requested.clone()
+    if !path_absent(requested) {
+        path = std.sys.Fs.resolve(requested) ?? return problem("Could not resolve the state file link")
+        if !file_kind(path,.File) { return problem("Expected a regular state file at $requested") }
+    }
+    let dir = std.path.parent(path) ?? return problem("Invalid state path")
+    std.sys.Fs.make_dir_all(dir) ?? return problem("Cannot create settings directory")
+    let fd = std.sys.Fs.open(dir,.Read) ?? return problem("Cannot open settings directory")
+    defer std.sys.Fs.close_quiet(move fd)
+    let deadline = std.sys.Clock.now() + 250000000
+    while (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err() {
+        if std.sys.Clock.now() >= deadline { return problem("Could not lock the state directory") }
+        std.time.sleep(std.time.millis(5))
+    }
+    let state = load_state(path)
+    if !string(state,"error").is_empty() { return state }
+    if string(req,"action") == "favorite" {
+        let device = field(req,"device")
+        let id = string(device,"id")
+        if id.is_empty() { return problem("Select a device first") }
+        let rows: Vec<std.json.Value> = []
+        let found = false
+        for row in array(field(state,"favorites")) {
+            if string(row,"id") == id { found = true }
+            else { rows.push(row.clone()) }
+        }
+        if !found {
+            let item = std.json.object()
+            for k in ["id","name","platform"] { item.push(k, .Str(string(device,k))) }
+            rows.push(item.finish())
+        }
+        state = put(state,"favorites",list(rows))
+    } else {
+        for k in ["last_device","last_config"] {
+            if field(req,k).is_str() { state = put(state,k,field(req,k)) }
+        }
+    }
+    let encoded = state.encode()
+    let content = std.json.format_pretty(encoded) ?? encoded.clone()
+    if content.len() >= 4194304 { return problem("State file exceeds 4 MiB") }
+    let staged = std.sys.AtomicFile.create(path,384) ?? return problem("Could not save settings")
+    if (try std.sys.AtomicFile.write_all(staged,"$content\n")).is_err() {
+        std.sys.AtomicFile.abort(move staged)
+        return problem("Could not write settings")
+    }
+    std.sys.AtomicFile.commit_durable(move staged,.Stable) ?? return problem("Could not persist settings")
+    state
+}
+
+priv fn history_dir(path: str, workspace: str) -> str needs { std.sys.Fs } {
+    let base = git_root(workspace)
+    let key = path_hash(if base.is_empty() { workspace.clone() } else { base.clone() })
+    let parent = std.path.parent(path) ?? "."
+    "$parent/flimru-run-history/$key"
+}
+
+priv fn private_node(st: std.sys.CStat, folder: bool) -> bool {
+    let mode: u16 = if folder { 448 } else { 384 }
+    let kind: std.sys.FileKind = if folder { .Dir } else { .File }
+    let .Some(uid) = std.os.current_euid() else { return false }
+    std.sys.stat_uid(st) == uid && (std.sys.stat_mode(st) & 511) == mode && std.sys.stat_meta(st).kind == kind
+}
+
+priv fn ensure_history(dir: str, create: bool) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let root = std.path.parent(dir) ?? return false
+    if create { std.sys.Fs.make_dir_all(std.path.parent(root) ?? ".") ?? return false }
+    for path in [root.clone(), dir.clone()] {
+        if create && !(std.sys.Fs.exists(path) ?? true) {
+            if (try std.sys.Fs.create_dir_mode(path,448)).is_err() && !(std.sys.Fs.exists(path) ?? false) { return false }
+        }
+        let st = std.os.lstat_bytes(path) ?? return false
+        if !private_node(st,true) { return false }
+    }
+    true
+}
+
+priv fn saved_id(id: str) -> bool {
+    let parts = id.split("-")
+    if parts.len() != 3 || parts[0].len() != 20 || parts[1].len() > 10 || parts[2].len() > 20 {
+        return false
+    }
+    for part in parts {
+        if part.is_empty() { return false }
+        for i in 0..part.len() {
+            if part.byte(i) < 48 || part.byte(i) > 57 { return false }
+        }
+    }
+    true
+}
+
+priv fn history_ids(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let ids: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) ?? return ids
+    for entry in entries {
+        let s = entry.name
+        if s.ends_with(".json") {
+            let id: str = s[0..s.len()-5]
+            if saved_id(id) { ids.push(id.clone()) }
+        }
+    }
+    ids.sort()
+    ids
+}
+
+priv fn read_saved(dir: str, id: str) -> std.json.Value needs { std.sys.Fs, std.os.Libc } {
+    if !saved_id(id) { return problem("Invalid saved run ID") }
+    let fd = std.sys.Fs.open("$dir/$id.json",.ReadNonBlockNoFollow) ?? return problem("Could not read the saved run")
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = fd.fstat() ?? return problem("Cannot inspect saved run")
+    if !private_node(st,false) { return problem("Run history requires private files owned by the current user") }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd,1048576) ?? return problem("Cannot read saved run")
+    let value = std.json.Value.parse_bytes(bytes.view_of()) ?? return problem("Saved log is invalid")
+    if string(value,"id") != id { return problem("Saved log has an invalid ID") }
+    for k in ["configuration","device","outcome","text"] {
+        if !field(value,k).is_str() { return problem("Saved log is invalid") }
+    }
+    let summary = field(value,"error_summary")
+    if (!summary.is_null() && !summary.is_str()) || !field(value,"truncated").is_bool()
+        || field(value,"started_millis").as_u64().is_none() {
+        return problem("Saved log is invalid")
+    }
+    value
+}
+
+priv fn metadata(saved: std.json.Value) -> std.json.Value {
+    let entry = std.json.object()
+    for k in ["id","started_millis","configuration","device","outcome","error_summary","truncated"] {
+        entry.push(k,field(saved,k))
+    }
+    entry.finish()
+}
+
+pub fn history(opts: std.json.Value, req: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.os.Libc } {
+    let dir = history_dir(string(opts,"state"),string(opts,"project"))
+    let id = string(req,"id")
+    if !id.is_empty() && !saved_id(id) { return problem("Invalid saved run ID") }
+    if id.is_empty() && req.get_view("cursor").is_some() { return problem("Specify a saved run ID to use a cursor") }
+    if !(std.sys.Fs.exists(dir) ?? true) {
+        if !id.is_empty() { return problem("No saved logs in this checkout") }
+        return put(.Null,"runs",list([]))
+    }
+    if !ensure_history(dir,false) { return problem("Run history requires private directories owned by the current user") }
+    if !id.is_empty() {
+        let saved = read_saved(dir,id)
+        if !string(saved,"error").is_empty() { return saved }
+        let text = string(saved,"text")
+        if flag(req,"full") { return saved }
+        let t = Transcript {}
+        t.text.push_str(text)
+        let page = t.page(req)
+        if flag(saved,"truncated") { page = put(page,"truncated",.Bool(true)) }
+        return put(page,"entry",metadata(saved))
+    }
+    let ids = history_ids(dir)
+    let rows: Vec<std.json.Value> = []
+    for i in 0..std.num.min(ids.len(),10) {
+        let item = read_saved(dir,ids[ids.len()-1-i])
+        if !string(item,"error").is_empty() { return item }
+        rows.push(metadata(item))
+    }
+    put(.Null,"runs",list(rows))
+}
+
+priv fn protect(mut values: Vec<str>, s: str) {
+    if s.is_empty() { return }
+    let encoded = quote(s)
+    let normalized = s.replace("\r\n","\n").replace("\r","\n")
+    for item in [s.clone(), normalized.clone(), encoded[1..encoded.len()-1].clone()] {
+        if !values.contains(item) { values.push(item.clone()) }
+    }
+    for line in normalized.lines() {
+        if !line.is_empty() && !values.contains(line) { values.push(line.clone()) }
+    }
+}
+
+priv fn define_value(mut values: Vec<str>, definition: str) {
+    let pos = definition.find("=") ?? definition.len()
+    let val = if pos == definition.len() { definition.clone() } else { definition[pos+1..definition.len()].clone() }
+    protect(mut values,val)
+    protect(mut values,std.enc.base64_str(definition,.Standard))
+}
+
+priv fn define_file(mut values: Vec<str>, path: str) -> bool needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded(path,4194304) ?? return false
+    let raw = data.to_str() ?? return false
+    let source = raw.replace("﻿","").trim()
+    if source.starts_with("{") {
+        let v = parse(source)
+        let .Object { keys, values: fields } = v else { return false }
+        for i in 0..keys.len() {
+            if fields[i].is_object() || fields[i].is_array() { return false }
+            let val = fields[i].as_str() ?? fields[i].encode()
+            define_value(mut values,"${keys[i]}=$val")
+        }
+    } else {
+        for line in source.lines() {
+            let item = line.trim()
+            if item.starts_with("#") || item.is_empty() { continue }
+            let equal = item.find("=") ?? return false
+            let k = item[0..equal].trim()
+            let key = if k.starts_with("export ") { k[7..k.len()].clone() } else { k.clone() }
+            let v = item[equal+1..item.len()].trim()
+            define_value(mut values,"$key=$v")
+            if v.len() >= 2 && ((v.starts_with("'") && v.ends_with("'")) || (v.starts_with("\"") && v.ends_with("\""))) {
+                protect(mut values,v[1..v.len()-1].clone())
+            }
+        }
+    }
+    true
+}
+
+priv fn secrets(plan: std.json.Value, mut values: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    for pair in std.sys.Env.vars() { protect(mut values,pair.1) }
+    if (plan.get("original_env") ?? field(plan,"env")) is .Object { values: env, .. } {
+        for i in 0..env.len() { protect(mut values,env[i].as_str() ?? "") }
+    }
+    for val in array(field(plan,"task_values")) { protect(mut values,val.as_str() ?? "") }
+    let args = array(plan.get("original_args") ?? field(plan,"args"))
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].as_str() ?? ""
+        if arg == "--" { break }
+        i += 1
+        let key = arg.split("=")[0].clone()
+        if key != "--dart-define" && key != "--dart-define-from-file" { continue }
+        let value = ""
+        if arg.len() > key.len() { value = arg[key.len()+1..arg.len()].clone() }
+        else {
+            if i >= args.len() { return false }
+            value = args[i].as_str() ?? ""
+            i += 1
+        }
+        if key == "--dart-define" { define_value(mut values,value) }
+        else {
+            let path = if value.starts_with("/") { value.clone() } else { std.path.join(string(plan,"cwd"),value) }
+            if !define_file(mut values,path) { return false }
+        }
+    }
+    true
+}
+
+// Find leftmost-longest matches against the original text so a replacement
+// marker can never become input to a second substitution.
+priv fn redact(s: str, values: Vec<str>, limit: u64) -> str {
+    let matches: Vec<u64> = Vec.filled(s.len(),0)
+    for secret in values {
+        if secret.is_empty() { continue }
+        let from: u64 = 0
+        while from < s.len() {
+            let pos = s.find_from(secret,from) ?? break
+            matches[pos] = std.num.max(matches[pos],secret.len())
+            from = pos + 1
+            while from < s.len() && !s.is_char_boundary(from) { from += 1 }
+        }
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() && out.len() < limit {
+        if matches[i] > 0 {
+            out.push("[redacted]")
+            i += matches[i]
+        } else {
+            let start = i
+            while i < s.len() && matches[i] == 0 { i += 1 }
+            out.push(s[start..i])
+        }
+    }
+    out[0..out.floor_char_boundary(std.num.min(limit,out.len()))].clone()
+}
+
+pub fn archive(plan: std.json.Value, summary: std.json.Value, text: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    cleanup_plan(plan)
+    let path = string(plan,"state")
+    if path.is_empty() { return }
+    let dir = history_dir(path,string(plan,"workspace"))
+    if !ensure_history(dir,true) { return }
+    let stamp = field(plan,"started_us").as_u64() ?? std.time.wall_ns().to_u64()/1000
+    let micros = "$stamp"
+    while micros.len() < 20 { micros = "0$micros" }
+    let parts = string(summary,"id").split("-")
+    let run = parts[parts.len()-1]
+    let id = "$micros-${std.os.current_pid()}-$run"
+    if !saved_id(id) { return }
+    let item = std.json.object()
+    item.push("id", .Str(id.clone()))
+    item.push("started_millis", .from_u64(stamp/1000))
+    let patterns: Vec<str> = []
+    let truncated = text.len() > 262144 || flag(plan,"truncated")
+    if secrets(plan,mut patterns) {
+        let start = text.len().saturating_sub(262144)
+        if text.len() > 262144 {
+            while start < text.len() && text.byte(start) != 10 { start += 1 }
+            if start < text.len() { start += 1 }
+        }
+        let clean = redact(text[start..text.len()],patterns,262145)
+        truncated = truncated || clean.len() > 262144
+        let retained = clean[0..clean.floor_char_boundary(std.num.min(clean.len(),262144))].clone()
+        let outcome = redact(string(summary,"outcome"),patterns,1024)
+        item.push("configuration",.Str(redact(string(plan,"configuration"),patterns,1024)))
+        item.push("device",.Str(redact(string(field(plan,"device"),"name"),patterns,1024)))
+        item.push("outcome",.Str(outcome.clone()))
+        if field(summary,"error_summary").is_null() { item.push("error_summary",.Null) }
+        else { item.push("error_summary",.Str(failure_summary(retained,outcome))) }
+        item.push("text",.Str(retained.clone()))
+    } else {
+        item.push("configuration",.Str("Saved run"))
+        item.push("device",.Str(""))
+        item.push("outcome",.Str("Output withheld"))
+        item.push("error_summary",.Null)
+        item.push("text",.Str("[Transcript withheld because known values could not be redacted.]\n"))
+    }
+    item.push("truncated",.Bool(truncated))
+    let file = "$dir/$id.json"
+    let body = item.finish().encode()
+    if body.len() > 1048576 { return }
+    let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/.lock"),.ReadWriteCreateNoFollow,384) ?? return
+    defer std.sys.Fs.close_quiet(move lock)
+    if !private_node(lock.fstat() ?? return,false) { return }
+    let deadline = std.sys.Clock.now()+2000000000
+    while (try std.sys.Fs.lock(lock,.ExclusiveNonBlocking)).is_err() {
+        if std.sys.Clock.now() >= deadline { return }
+        std.time.sleep(std.time.millis(10))
+    }
+    let pending = "$dir/.$id.tmp"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(pending),.CreateNew,384) ?? return
+    defer std.os.unlink_quiet(pending)
+    defer std.sys.Fs.close_quiet(move fd)
+    std.os.write_all(fd,body) ?? return
+    std.os.link(pending,file) ?? return
+    let ids = history_ids(dir)
+    for i in 0..ids.len().saturating_sub(10) {
+        let old = "$dir/${ids[i]}.json"
+        let st = std.os.lstat_bytes(old) ?? continue
+        if private_node(st,false) { std.os.unlink_quiet(old) }
+    }
+}
+
+test "archive id and redaction" {
+    assert saved_id("00000000000000000001-123-1")
+    assert !saved_id("../../state")
+    assert redact("éfoobar foo", ["foo","foobar"], 200) == "é[redacted] [redacted]"
+}

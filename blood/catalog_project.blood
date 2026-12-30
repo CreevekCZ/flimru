@@ -1,0 +1,153 @@
+namespace flimru
+
+priv fn file_kind(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat(path) else { return false }
+    if st.kind != .Symlink { return st.kind == kind }
+    let .Ok(target) = try std.path.resolve(path) else { return false }
+    let .Ok(resolved) = try std.sys.Fs.stat(target) else { return false }
+    resolved.kind == kind
+}
+
+priv fn path_absent(path: str) -> bool needs { std.sys.Fs } {
+    let .Err(err) = try std.sys.Fs.lstat(path) else { return false }
+    err.kind == .NotFound
+}
+
+priv fn lacks_catalog(root: str) -> bool needs { std.sys.Fs } {
+    path_absent("$root/.vscode/launch.json") && (path_absent("$root/.vscode") || file_kind("$root/.vscode", .Dir))
+}
+
+priv fn manifest_matches(root: str, module_only: bool) -> bool needs { std.sys.Fs } {
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded("$root/pubspec.yaml", 4194304) else { return false }
+    let .Ok(doc) = try yaml.parse_bytes_with(raw.view_of(), yaml.Options { max_depth: 64 }) else { return false }
+    if doc.doc_count() != 1 { return false }
+    for i in 0..doc.node_count() {
+        if doc.kind(yaml.NodeId { idx: i.to_u32() }) is .Alias { return false }
+    }
+    let .Some(top) = doc.root_id() else { return false }
+    if module_only {
+        let .Some(f) = doc.get(top, "flutter") else { return false }
+        return doc.get(f, "module").is_some()
+    }
+    let .Some(deps) = doc.get(top, "dependencies") else { return false }
+    let .Some(flutter) = doc.get(deps, "flutter") else { return false }
+    let .Some(sdk) = doc.get(flutter, "sdk") else { return false }
+    (doc.as_str(sdk) ?? "") == "flutter"
+}
+
+// When no catalog survives, the original directory can still have a live owner.
+pub fn workspace(path: str) -> str needs { std.sys.Fs } {
+    let original = std.path.resolve(path) ?? path.clone()
+    let root = original.clone()
+    loop {
+        if !lacks_catalog(root) || manifest_matches(root, false) { return root }
+        if !path_absent("$root/.git") { break }
+        let next = std.path.parent(root) ?? ""
+        if next.is_empty() || next == root { break }
+        root = next
+    }
+    original
+}
+
+priv fn inside_project(root: str, entry: str) -> bool needs { std.sys.Fs } {
+    let .Ok(actual) = try std.path.resolve(std.path.join(root, entry)) else { return false }
+    let .Ok(base) = try std.path.resolve(root) else { return false }
+    (base == "/" || actual.starts_with("$base/")) && file_kind(actual, .File)
+}
+
+priv struct AppEntry {
+    priv label: str,
+    priv entry: str,
+    priv mode: str,
+    priv flavor: str = "",
+}
+
+priv fn simple_entry(root: str, app: AppEntry) -> std.json.Value {
+    let AppEntry { label, entry, mode, flavor } = app
+    let o = std.json.object()
+    o.push("name", .Str(label.clone()))
+    o.push("label", .Str(label.clone()))
+    o.push("cwd", .Str(root.clone()))
+    o.push("program", .Str(entry.clone()))
+    o.push("flutterMode", .Str(mode.clone()))
+    o.push("env", std.json.object().finish())
+    let args: Vec<str> = []
+    if !flavor.is_empty() {
+        args.push("--flavor")
+        args.push(flavor.clone())
+    }
+    o.push("args", parse(std.json.encode(args)))
+    o.finish()
+}
+
+priv fn load_launch(root: str, launch: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    if !file_kind(root, .Dir) { return problem("PROJECT must be a directory") }
+    if launch.is_empty() && lacks_catalog(root) {
+        if !manifest_matches(root, false) {
+            return problem("No launch file or readable Flutter pubspec.yaml with a Flutter SDK dependency was found.")
+        }
+        let entries: Vec<std.json.Value> = []
+        if inside_project(root, "lib/main.dart") {
+            for label in ["Debug", "Profile", "Release"] {
+                entries.push(simple_entry(root, AppEntry { label: label.clone(), entry: "lib/main.dart", mode: std.text.ascii_lower_str(label) }))
+            }
+        }
+        let obj = std.json.object()
+        let source = if entries.is_empty() { "custom_only" } else { "builtin" }
+        obj.push("source", .Str(source.clone()))
+        obj.push("revision", .Str(source))
+        obj.push("entries", list(entries))
+        obj.push("warnings", list([]))
+        return obj.finish()
+    }
+    let path = std.path.join(root, if launch.is_empty() { ".vscode/launch.json" } else { launch })
+    let bytes = std.sys.Fs.read_regular_bounded(path,4194304) catch {
+        std.sys.IoError { kind, .. } => {
+            let reason = match kind {
+                .NotFound => "Launch configuration file was not found.",
+                .Denied => "Permission denied reading the launch configuration file.",
+                .IsDir => "Launch configuration path must be a regular file.",
+                .Invalid => if file_kind(path,.File) { "Launch configuration file exceeds the 4 MiB input limit." }
+                    else { "Launch configuration path must be a regular file." },
+                _ => "Could not read the launch configuration file.",
+            }
+            return problem(reason)
+        },
+    }
+    let .Ok(raw) = try bytes.to_str() else { return problem("Launch configuration file must contain UTF-8 text.") }
+    launch_entries(raw, root)
+}
+
+priv fn sdk_for(opts: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let root = string(opts, "project")
+    let explicit = string(opts, "flutter")
+    let path = ""
+    let prefix: Vec<std.json.Value> = []
+    if !explicit.is_empty() {
+        if flag(opts, "fvm") { return problem("Cannot combine --flutter and --fvm.") }
+        if explicit.contains("/") {
+            path = std.path.resolve(explicit) ?? ""
+            if path.is_empty() { return problem("Flutter executable not found: $explicit") }
+        } else {
+            path = std.sys.which(explicit, .AllowScripts) ?? ""
+            if path.is_empty() { return problem("Flutter executable not found in PATH") }
+        }
+    } else if flag(opts, "fvm") || file_kind("$root/.fvmrc", .File) || file_kind("$root/.fvm/fvm_config.json", .File) {
+        let linked = "$root/.fvm/flutter_sdk/bin/flutter"
+        if file_kind(linked, .File) { path = linked } else {
+            path = std.sys.which("fvm", .AllowScripts) ?? ""
+            if path.is_empty() { return problem("This project uses FVM, but fvm is not in PATH. Install FVM or pass --flutter /path/to/flutter.") }
+            prefix.push(.Str("flutter"))
+        }
+    } else {
+        path = std.sys.which("flutter", .AllowScripts) ?? ""
+        if path.is_empty() { return problem("flutter is not in PATH. Install Flutter or pass --flutter /path/to/flutter.") }
+    }
+    let actual = std.path.resolve(path) ?? path.clone()
+    let .Ok(st) = try std.sys.Fs.stat(actual) else { return problem("Flutter executable not found: $path") }
+    if st.kind != .File || (st.mode & 73) == 0 { return problem("Flutter tool is not executable: $actual") }
+    let o = std.json.object()
+    o.push("flutter", .Str(actual))
+    o.push("flutter_prefix", list(prefix))
+    o.finish()
+}

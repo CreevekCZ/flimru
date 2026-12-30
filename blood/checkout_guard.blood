@@ -1,0 +1,251 @@
+namespace flimru
+
+// Fs.resolve preserves absent trailing components. Rust canonicalize requires
+// the whole path to exist, including the destination of the last symlink.
+priv fn existing_path(path: str) -> str needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) ?? return ""
+    let .Ok(_) = try std.sys.Fs.stat(resolved) else { return "" }
+    resolved
+}
+
+// Explicit settings constrain the owner's launch policy in the selected checkout.
+// Map a launch path before comparing it, without collapsing symlink/.. components.
+priv fn project_settings(opts: std.json.Value, target: str) -> std.json.Value {
+    let source = string(opts, "project")
+    let result = put(opts, "project", .Str(target.clone()))
+    let launch = string(opts, "launch")
+    if target == source || launch.is_empty() { return result }
+    let local = launch.clone()
+    if launch.starts_with("/") {
+        let prefix = if source.ends_with("/") { source.clone() } else { "$source/" }
+        if !launch.starts_with(prefix) { return problem("The explicit launch file is outside the original checkout") }
+        let i = prefix.len()
+        while i < launch.len() && launch.byte(i) == 47 { i += 1 }
+        local = launch[i..launch.len()].clone()
+    }
+    if local.split("/").contains("..") { return problem("The launch path cannot be mapped to another checkout.") }
+    put(result, "launch", .Str(local))
+}
+
+pub fn owner_settings(previous: std.json.Value, opts: std.json.Value, destination: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let target = field(destination, "workspace").as_str() ?? string(opts, "project")
+    let request = project_settings(opts, target)
+    if !previous.is_object() || !string(request, "error").is_empty() { return request }
+    let owner = project_settings(previous, target)
+    if !string(owner, "error").is_empty() { return owner }
+    let active = string(owner, "launch")
+    let path = std.path.join(target, if active.is_empty() { ".vscode/launch.json" } else { active })
+    let root = string(destination, "root")
+    // The owner can use a different catalog from the client's initial listing.
+    if !root.is_empty() && target != string(previous, "project") {
+        let mapped = existing_path(path)
+        if !mapped.is_empty() && !path_in_root(mapped, root) {
+            return problem("A Flutter project path resolves outside this worktree. Refresh worktrees.")
+        }
+    }
+    let explicit = string(request, "launch")
+    if !explicit.is_empty() {
+        let requested = std.path.join(target, explicit)
+        // An attached viewer needs the catalog's own reload error and its
+        // last valid data when its explicit file disappears.
+        if requested != path || opts.get_view("viewer").is_none() {
+            let canonical = existing_path(requested)
+            if canonical.is_empty() || !file_kind(canonical, .File) || (requested != path && canonical != existing_path(path)) {
+                return problem("The requested --launch file is missing or differs from the active workspace catalog. List sessions or attach with plain flimru to control existing runs.")
+            }
+        }
+    }
+    if !string(request, "flutter").is_empty() || flag(request, "fvm") {
+        let tool = sdk_for(request)
+        if !string(tool, "error").is_empty() { return tool }
+        if tool != sdk_for(owner) {
+            return problem("The requested Flutter SDK differs from the active workspace SDK. Attach with plain flimru to control existing runs.")
+        }
+    }
+    if flag(request, "no_project_helpers") && ipad_helper(owner) {
+        return problem("The active workspace has the Designed for iPad runner enabled.")
+    }
+    let effective = request.clone()
+    for key in ["flutter", "launch", "fvm", "no_project_helpers", "state"] {
+        if owner.get_view(key).is_some() || (key != "state" && request.get_view(key).is_some()) {
+            effective = put(effective, key, field(owner, key))
+        }
+    }
+    effective
+}
+
+priv fn path_in_root(path: str, root: str) -> bool {
+    !root.is_empty() && (root == "/" || path == root || path.starts_with("$root/"))
+}
+
+// Worktrees can be nested. Git returns canonical roots, so the longest matching
+// component prefix identifies which checkout owns the resolved path.
+priv fn checkout_path(root: str, trees: std.json.Value, label: str, path: str) -> str needs { std.sys.Fs } {
+    let resolved = existing_path(path)
+    if resolved.is_empty() { return "" }
+    let closest = ""
+    for i in 0..trees.len() {
+        let .Some(tree) = trees.at_view(i) else { continue }
+        let candidate = string(tree, "root")
+        if candidate.len() > closest.len() && path_in_root(resolved, candidate) { closest = candidate }
+    }
+    if !closest.is_empty() && closest != root { return "$label resolves into another Git worktree: $resolved" }
+    ""
+}
+
+pub fn launch_paths(row: std.json.Value, trees: std.json.Value, launch: std.json.Value) -> str needs { std.sys.Fs } {
+    let root = string(row, "root")
+    if root.is_empty() { return "" }
+    let cwd = string(launch, "cwd")
+    let program = string(launch, "program")
+    let entry = !program.is_empty() && program != "test"
+    let path = std.path.join(cwd, program)
+    if entry && !program.starts_with("/") {
+        let resolved = existing_path(path)
+        if resolved.is_empty() { return "Dart entry point is missing. Refresh worktrees." }
+        let project = std.sys.Fs.resolve(string(row, "workspace")) ?? ""
+        if !file_kind(resolved, .File) || !path_in_root(resolved, project) {
+            return "Dart entry point must be a file in this Flutter workspace."
+        }
+    }
+    let issue = checkout_path(root, trees, "Working directory", cwd)
+    if !issue.is_empty() { return issue }
+    if entry {
+        let error = checkout_path(root, trees, "Dart entry point", path)
+        if !error.is_empty() { return error }
+    }
+    let options = app_options(launch)
+    let i: u64 = 0
+    let targeted = false
+    while i < options.len() {
+        let arg = options[i]
+        i += 1
+        let target = ""
+        if arg == "-t" || arg == "--target" {
+            if i == options.len() { break }
+            target = options[i].clone()
+            i += 1
+        } else if arg.starts_with("--target=") { target = arg[9..arg.len()].clone() }
+        else if arg.starts_with("-t=") { target = arg[3..arg.len()].clone() }
+        else if arg.starts_with("-t") { target = arg[2..arg.len()].clone() }
+        else { continue }
+        targeted = true
+        let error = checkout_path(root, trees, "Dart target", std.path.join(cwd, target))
+        if !error.is_empty() { return error }
+    }
+    if !entry && !targeted && !flag(launch, "test") && program != "test" {
+        return checkout_path(root, trees, "Dart target", std.path.join(cwd, "lib/main.dart"))
+    }
+    ""
+}
+
+test "worktree launch checks the most specific checkout and every Flutter target form before --" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("flimru-target-paths")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let nested = "$root/nested"
+        let target = "$nested/other.dart"
+        std.sys.Fs.make_dir_all(nested)?
+        std.sys.write_text(target, "")?
+        std.sys.Fs.symlink(nested, "$root/link")?
+        let row = put(put(.Null, "workspace", .Str(root.clone())), "root", .Str(root.clone()))
+        let child = put(put(.Null, "workspace", .Str(nested.clone())), "root", .Str(nested.clone()))
+        let trees = list([child.clone(), row.clone()])
+        let launch = put(.Null, "cwd", .Str(root.clone()))
+        let other = put(launch, "cwd", .Str(nested.clone()))
+        assert launch_paths(child, trees, put(other, "program", .Str("other.dart"))).is_empty()
+        assert launch_paths(row, trees, other).starts_with("Working directory resolves")
+        assert launch_paths(row, trees, put(launch, "program", .Str("$root/link/other.dart"))).starts_with("Dart entry point resolves")
+        assert launch_paths(row, trees, put(launch, "program", .Str("missing.dart"))).contains("missing")
+        assert launch_paths(row, trees, put(launch, "args", list([.Str("-t$nested/missing.dart")]))).is_empty()
+        for form in [
+            list([.Str("-t"), .Str("link/other.dart")]),
+            list([.Str("--target"), .Str(target.clone())]),
+            list([.Str("--target=lib/valid.dart"), .Str("-t$target")]),
+            list([.Str("-t=$target")]),
+            list([.Str("--target=$target")]),
+        ] {
+            let args = put(launch, "args", form)
+            assert launch_paths(row, trees, args).starts_with("Dart target resolves")
+            let separated: Vec<std.json.Value> = [.Str("--")]
+            for item in array(form) { separated.push(item.clone()) }
+            assert launch_paths(row, trees, put(launch, "args", list(separated))).is_empty()
+        }
+        std.sys.Fs.make_dir_all("$root/lib")?
+        std.sys.Fs.symlink(target, "$root/lib/main.dart")?
+        assert launch_paths(row, trees, launch).starts_with("Dart target resolves")
+        assert launch_paths(row, trees, put(launch, "test", .Bool(true))).is_empty()
+        assert launch_paths(row, trees, put(launch, "args", list([.Str("--target=own.dart")]))).is_empty()
+        assert launch_paths(.Null, list([]), launch).is_empty()
+    }
+}
+
+test "relative entries must remain files in the selected Flutter workspace" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("flimru-entry-paths")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/app/lib")?
+        std.sys.write_text("$root/outside.dart", "")?
+        std.sys.Fs.symlink("$root/outside.dart", "$root/app/lib/main.dart")?
+        let row = put(put(.Null, "workspace", .Str("$root/app")), "root", .Str(root.clone()))
+        let trees = list([row.clone()])
+        let launch = put(.Null, "cwd", .Str("$root/app"))
+        for path in ["lib", "lib/main.dart", "../outside.dart"] {
+            assert launch_paths(row, trees, put(launch, "program", .Str(path.clone()))).contains("must be a file")
+        }
+        assert launch_paths(row, trees, put(launch, "program", .Str("$root/outside.dart"))).is_empty()
+    }
+}
+
+test "owner constrains the destination SDK and launch file and honors disabled helpers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("flimru-owner-policy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let source = "$root/one"
+        let dest = "$root/two"
+        std.sys.Fs.make_dir_all("$source/.vscode")?
+        std.sys.Fs.make_dir_all("$dest/.vscode")?
+        std.sys.Fs.make_dir_all("$dest/.fvm/flutter_sdk/bin")?
+        std.sys.write_text("$dest/.fvmrc", "{}")?
+        std.sys.Fs.symlink("/bin/sh", "$dest/.fvm/flutter_sdk/bin/flutter")?
+        std.sys.write_text("$dest/.vscode/launch.json", "{}")?
+        std.sys.Fs.symlink("$dest/.vscode/launch.json", "$dest/alias.json")?
+        std.sys.write_text("$source/.vscode/launch.json", "{}")?
+        std.sys.Fs.symlink("$source/.vscode/launch.json", "$dest/external.json")?
+        std.sys.write_text("$dest/other.json", "{}")?
+        let row = put(put(.Null, "workspace", .Str(dest.clone())), "root", .Str(dest.clone()))
+        let owner = put(put(.Null, "project", .Str(source.clone())), "state", .Str("owner-state"))
+        let options = put(parse(r#"{"flutter":"/bin/sh","state":"client-state","no_project_helpers":true,"viewer":52}"#), "project", .Str(source.clone()))
+        let request = put(options, "launch", .Str("$source/alias.json"))
+        let active = owner_settings(owner, request, row)
+        assert string(active, "error").is_empty()
+        assert string(active, "state") == "owner-state" && string(active, "project") == dest
+        assert number(active, "viewer") == 52 && !flag(active, "no_project_helpers")
+        assert string(active, "flutter").is_empty() && string(active, "launch").is_empty()
+        let fixed = put(owner, "launch", .Str("$source/.vscode/launch.json"))
+        assert string(owner_settings(fixed, request, row), "launch") == ".vscode/launch.json"
+        let absent = put(owner, "launch", .Str("removed.json"))
+        let viewer = put(absent, "viewer", .from_u64(52))
+        assert string(owner_settings(absent, viewer, row), "error").is_empty()
+        assert string(owner_settings(absent, absent, row), "error").contains("--launch")
+        let fvm = put(put(.Null, "project", .Str(source.clone())), "fvm", .Bool(true))
+        let sdk = owner_settings(put(owner, "flutter", .Str("/bin/sh")), fvm, row)
+        assert string(sdk, "flutter") == "/bin/sh" && !flag(sdk, "fvm")
+        assert string(owner_settings(.Null, request, row), "launch") == "alias.json"
+        assert string(owner_settings(fixed, put(request, "flutter", .Str("/bin/ls")), row), "error").contains("SDK differs")
+        for bad in ["missing.json", "other.json"] {
+            assert string(owner_settings(owner, put(request, "launch", .Str(bad.clone())), row), "error").contains("--launch")
+        }
+        assert string(owner_settings(put(owner, "launch", .Str("$root/outside.json")), options, row), "error").contains("outside")
+        assert string(owner_settings(put(owner, "launch", .Str("external.json")), options, row), "error").contains("outside this worktree")
+        assert string(owner_settings(put(owner, "launch", .Str("lib/../launch.json")), options, row), "error").contains("cannot be mapped")
+        std.sys.Fs.make_dir_all("$dest/scripts")?
+        std.sys.write_text("$dest/scripts/run_mac_designed_for_ipad.sh", "")?
+        assert string(owner_settings(owner, request, row), "error").contains("iPad")
+        let disabled = put(owner, "no_project_helpers", .Bool(true))
+        assert flag(owner_settings(disabled, request, row), "no_project_helpers")
+    }
+}

@@ -1,0 +1,62 @@
+namespace flimru
+
+// The worker owns just the SDK query. No terminal state, launch secrets, or
+// PTY handles cross this boundary. A closed inbox cancels the process group.
+priv fn discover_sdk(seed: std.json.Value, incoming: std.sync.Channel<std.json.Value>) -> std.json.Value needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(string(seed, "flutter"))
+    cmd.cwd = string(seed, "workspace")
+    for p in array(field(seed, "flutter_prefix")) { std.sys.arg(mut cmd, p.as_str() ?? "") }
+    for a in ["devices", "--machine", "--device-timeout", "5"] { std.sys.arg(mut cmd, a) }
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, opts) ?? return problem("Could not start Flutter device discovery.")
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + 25000000000
+    let out_done = false
+    let err_done = false
+    let fault = ""
+    loop {
+        if incoming.is_closed() { fault = "Device discovery cancelled."
+            break }
+        if std.sys.Clock.now() >= end { fault = "Flutter device discovery timed out after 25 seconds."
+            break }
+        if !out_done {
+            match try child.read_stdout_within(mut stdout, 10000000) {
+                .Ok(n) => out_done = n == 0,
+                .Err(e) => { if !(e.kind is .TimedOut) { fault = "Could not read the Flutter device list." } },
+            }
+        }
+        if !err_done {
+            match try child.read_stderr_within(mut stderr, if out_done { 10000000 } else { 0 }) {
+                .Ok(n) => err_done = n == 0,
+                .Err(e) => { if !(e.kind is .TimedOut) { fault = "Could not read Flutter diagnostics." } },
+            }
+        }
+        if stdout.len() + stderr.len() > 1048576 { fault = "Flutter device output exceeded the 1 MiB limit." }
+        if !fault.is_empty() { break }
+        if out_done && err_done {
+            if (child.wait_within(10000000) ?? .None).is_some() { break }
+        }
+    }
+    if !fault.is_empty() {
+        std.sys.IoChild.abort(move child)
+        return problem(fault)
+    }
+    let status = std.sys.IoChild.wait(move child) ?? return problem("Could not wait for Flutter device discovery.")
+    let raw = stdout.to_str() ?? return problem("Flutter device output is not UTF-8.")
+    discovery_result(status, raw, std.text.from_utf8_lossy(stderr))
+}
+
+pub fn discover_background(incoming: std.sync.Channel<std.json.Value>, outgoing: std.sync.Channel<std.json.Value>) needs { std.sys.Process, std.sys.Clock } {
+    while !incoming.is_closed() {
+        let seed = incoming.recv() ?? break
+        if incoming.is_closed() { break }
+        let devices = discover_sdk(seed, incoming)
+        if incoming.is_closed() { break }
+        let result = std.json.object()
+        for key in ["workspace", "worktree", "flutter"] { result.push(key, field(seed, key)) }
+        if devices.is_array() { result.push("devices", devices) }
+        else { result.push("discovery_error", field(devices,"error")) }
+        if outgoing.try_send(result.finish()).is_err() && outgoing.is_closed() { break }
+    }
+}

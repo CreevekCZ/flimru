@@ -1,0 +1,245 @@
+namespace flimru
+
+// Interactive, CLI and MCP clients all resolve fresh launch data in the
+// requested checkout. The owner alone decides whether there is a free slot.
+priv fn launch_settings(opts: std.json.Value, destination: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let reply = remote(opts,put(view_request("settings"),"workspace",field(destination,"workspace")))
+    if !string(reply,"error").is_empty() { return reply }
+    let active = owner_settings(field(reply,"options"),opts,destination)
+    if !string(active,"error").is_empty() { return active }
+    let target = string(destination,"workspace")
+    if field(reply,"recent").is_object() { active = put(active,"_recent",field(reply,"recent")) }
+    if string(active,"launch").is_empty() && array(field(reply,"file_backed")).contains(.Str(target.clone())) {
+        active = put(active,"launch",.Str(".vscode/launch.json"))
+    }
+    active
+}
+
+pub fn cleanup_plan(p: std.json.Value) needs { std.sys.Fs, std.os.Libc } {
+    for key in ["vm_file","task_file"] {
+        let path = string(p,key)
+        let dir = std.path.parent(path) ?? continue
+        if key == "vm_file" {
+            if !path.ends_with("/service-uri") || !dir.contains("/flimru-vm-service-") { continue }
+            std.os.unlink_quiet(path)
+            std.sys.Fs.remove(dir) ?? continue
+        } else if path.starts_with("$dir/flimru-prelaunch-") { std.os.unlink_quiet(path) }
+    }
+}
+
+// Do not compete for a device if an installed, wire-incompatible Flimru
+// owns the same workspace. Never create, write or unlink its endpoint.
+priv fn occupied_lock(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = fd.fstat() ?? return false
+    if !private_node(st,false) { return false }
+    match try std.sys.Fs.lock(fd,.ExclusiveNonBlocking) {
+        .Err(err) => err.kind == .WouldBlock,
+        .Ok(_) => false,
+    }
+}
+
+priv fn older_owner(base: str, key: str, project: str, trees: std.json.Value) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let root = std.os.lstat_bytes(base) ?? return false
+    if !private_node(root,true) { return false }
+    let candidates: Vec<str> = [key.clone(),project.clone()]
+    for row in array(trees) { candidates.push(string(row,"workspace")) }
+    for path in candidates {
+        if path.is_empty() { continue }
+        let digest = path_hash(path)
+        if occupied_lock("$base/${digest[0..32]}.lock") { return true }
+    }
+    false
+}
+
+priv fn prepare_batch(active: std.json.Value, wire: std.json.Value, mut prepared: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let req = field(wire,"intent")
+    let row = field(wire,"destination")
+    let targets = put(put(put(.Null,"devices",field(wire,"devices")),"workspace",field(row,"workspace")),"revision",field(wire,"revision"))
+    let ids = array(field(req,"devices"))
+    if ids.is_empty() { ids.push(field(req,"device")) }
+    if ids.len() > 8 { return problem("Select up to eight devices") }
+    let project = string(active,"project")
+    let custom = req.get_view("entry").is_some() || req.get_view("flavor").is_some() || req.get_view("mode").is_some()
+    let seen: Vec<str> = []
+    for id in ids {
+        let device = id.as_str() ?? return problem("Expected a device ID")
+        if seen.contains(device) { return problem("Device selected more than once") }
+        seen.push(device.clone())
+        let launch = plan(active,targets,put(req,"device",id))
+        if !string(launch,"error").is_empty() { return launch }
+        if ids.len() > 1 && !flag(launch,"needs_device") { return problem("Tests without a device can only run once.") }
+        if req.get_view("expected_flavor").is_some() && string(launch,"flavor") != string(req,"expected_flavor") {
+            return problem("The matching configuration uses a different Flutter flavor in this worktree.")
+        }
+        let scope_error = launch_paths(row,field(wire,"trees"),launch)
+        if !scope_error.is_empty() { return problem(scope_error) }
+        let signature = std.json.object()
+        for k in ["executable","cwd","args","env","task"] { signature.push(k,field(launch,k)) }
+        let fingerprint = path_hash(signature.finish().encode())
+        launch = put(launch,"fingerprint",.Str(fingerprint))
+        launch = put(launch,"custom",.Bool(custom))
+        launch = put(launch,"workspace",.Str(project.clone()))
+        launch = put(launch,"checkout",field(row,"root"))
+        launch = put(launch,"worktree_label",field(row,"name"))
+        launch = put(launch,"state",field(active,"state"))
+        launch = put(launch,"started_us",.from_u64(std.time.wall_ns().to_u64()/1000))
+        launch = capture_service(launch)
+        if !string(launch,"error").is_empty() { return launch }
+        let wrapped = prepare_tasks(launch,std.os.self_path() ?? "")
+        if !string(wrapped,"error").is_empty() {
+            cleanup_plan(launch)
+            return wrapped
+        }
+        prepared.push(wrapped)
+    }
+    put(.Null,"plans",list(prepared))
+}
+
+// Rebuild every command in the owner's environment. No client-supplied
+// executable, environment, argument vector or task file is executed.
+pub fn verified_start(previous: std.json.Value, wire: std.json.Value, attached: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let row = field(wire,"destination")
+    let opts = field(wire,"_options")
+    if attached { opts = put(opts,"viewer",field(wire,"_viewer")) }
+    let project = string(row,"workspace")
+    let key = string(previous,"key")
+    let uid = std.os.current_euid() ?? return problem("Could not identify the workspace owner.")
+    if older_owner("/tmp/flimru-$uid",key,project,field(wire,"trees")) {
+        return problem("An earlier Flimru owner is active. Use its original client to manage those runs.")
+    }
+    let stamp = checkout_stamp(row,key)
+    let stale = "Worktree changed since it was listed. Refresh worktrees."
+    if stamp.is_empty() || (!string(row,"root").is_empty() && stamp != string(wire,"stamp")) { return problem(stale) }
+    let active = owner_settings(previous,opts,row)
+    if !string(active,"error").is_empty() { return active }
+    if string(wire,"file_workspace") == project && string(active,"launch").is_empty() {
+        active = put(active,"launch",.Str(".vscode/launch.json"))
+    }
+    if attached && field(wire,"fallback").is_object() {
+        active = put(put(active,"viewer",field(wire,"_viewer")),"_fallback",field(wire,"fallback"))
+    }
+    let sdk = sdk_for(active)
+    if sdk != field(wire,"sdk") { return problem("The requested Flutter SDK differs from the active workspace SDK.") }
+    let prepared: Vec<std.json.Value> = []
+    let result = prepare_batch(active,wire,mut prepared)
+    if !string(result,"error").is_empty() || checkout_stamp(row,key) != stamp {
+        for p in prepared { cleanup_plan(p) }
+        if !string(result,"error").is_empty() { return result }
+        return problem(stale)
+    }
+    result
+}
+
+priv fn request_launch(opts: std.json.Value, active: std.json.Value, route: std.json.Value, targets: std.json.Value, req: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let row = field(route,"destination")
+    let project = string(active,"project")
+    let stamp = checkout_stamp(row,string(opts,"key"))
+    if stamp.is_empty() || stamp != string(route,"stamp") { return problem("Worktree changed since it was listed. Refresh worktrees.") }
+    if field(row,"selector").is_str() {
+        let check = select_tree(opts,tree_list(opts),put(.Null,"worktree",field(row,"selector")))
+        if !string(check,"error").is_empty() { return check }
+    }
+    let intent = std.json.object()
+    for k in ["config","config_index","entry","mode","flavor","device","devices","expected_config","expected_revision","expected_flavor"] {
+        if req.get_view(k).is_some() { intent.push(k,field(req,k)) }
+    }
+    let request = intent.finish()
+    // Refuse invalid starts without creating an idle owner.
+    let candidate = plan(active,targets,request)
+    if !string(candidate,"error").is_empty() { return candidate }
+    let check_paths = launch_paths(row,field(route,"trees"),candidate)
+    if !check_paths.is_empty() { return problem(check_paths) }
+    let packet = put(route,"action",.Str("start"))
+    if string(targets,"configuration_source") == "launch_file" { packet = put(packet,"file_workspace",.Str(project.clone())) }
+    if field(active,"_fallback").is_object() {
+        // Only the selected row must cross the socket on a failed manual reload.
+        let fallback = field(active,"_fallback")
+        let n = number(request,"config_index")
+        if n == 0 { return problem("Reload the configuration before running.") }
+        let entry = field(fallback,"entries").at(n-1) ?? return problem("Select a configuration first.")
+        packet = put(packet,"fallback",put(put(.Null,"revision",field(fallback,"revision")),"entries",list([entry])))
+        request = put(request,"config_index",.from_u64(1))
+    }
+    packet = put(packet,"intent",request)
+    let selected = array(field(request,"devices"))
+    if selected.is_empty() { selected.push(field(request,"device")) }
+    let devices: Vec<std.json.Value> = []
+    for device in array(field(targets,"devices")) {
+        if selected.contains(field(device,"id")) { devices.push(device.clone()) }
+    }
+    packet = put(packet,"devices",list(devices))
+    packet = put(packet,"revision",field(targets,"revision"))
+    packet = put(packet,"sdk",sdk_for(active))
+    remote(opts,packet)
+}
+
+pub fn dispatch(opts: std.json.Value, req: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let action = string(req,"action")
+    if action == "favorite" || action == "remember" { return save_selection(string(opts,"state"),req) }
+    if action == "sessions" && req.get_view("id").is_none() {
+        let result = remote(opts,req)
+        if !string(result,"error").is_empty() || opts.get_view("viewer").is_some() { return result }
+        let trees = tree_list(opts)
+        let status = put(catalog_status(opts),"sessions",field(result,"sessions"))
+        return put(status,"worktrees",if trees.is_array() { trees } else { list([]) })
+    }
+    if action != "targets" && action != "start" && action != "history" { return remote(opts,req) }
+    let trees = tree_list(opts)
+    if !trees.is_array() { return trees }
+    if trees.len() == 0 && string(opts,"key") != string(opts,"project") {
+        return problem("The original Git checkout is no longer available.")
+    }
+    let row = select_tree(opts,trees,req)
+    if !string(row,"error").is_empty() { return row }
+    if action == "history" {
+        return history(put(opts,"project",field(row,"workspace")),req)
+    }
+    let active = launch_settings(opts,row)
+    if !string(active,"error").is_empty() { return active }
+    let route = put(put(.Null,"destination",row),"trees",trees)
+    if action == "start" { route = put(route,"stamp",.Str(checkout_stamp(row,string(opts,"key")))) }
+    let saved = load_state(string(active,"state"))
+    active = put(active,"favorites",field(saved,"favorites"))
+    for k in ["config_offset","show_incompatible","all","cached_devices"] {
+        if req.get_view(k).is_some() { active = put(active,k,field(req,k)) }
+    }
+    if action == "start" {
+        active = put(active,"show_incompatible",.Bool(true))
+        active = put(active,"all",.Bool(true))
+    }
+    let targets = catalog(active,true)
+    // Only the local viewer can reuse a previously parsed catalog. Recheck
+    // the entry, supported modes, files and task graph in plan() as usual.
+    if action == "start" && opts.get_view("viewer").is_some() && !string(targets,"error").is_empty() {
+        let saved_catalog = field(req,"_last_good")
+        if field(saved_catalog,"_launch").is_object() && field(saved_catalog,"workspace") == field(active,"project")
+            && field(saved_catalog,"configuration_source") == .Str("launch_file") {
+            active = put(active,"_fallback",field(saved_catalog,"_launch"))
+            targets = saved_catalog
+        }
+    }
+    if !string(targets,"error").is_empty() {
+        let guidance = string(catalog_status(active),"guidance")
+        if !guidance.is_empty() { return problem("${string(targets,"error")} $guidance") }
+        return targets
+    }
+    let result = targets.clone()
+    if action == "targets" {
+        if string(targets,"configuration_source") == "launch_file" {
+            let _ = remote(opts,put(view_request("file-backed"),"file_workspace",field(active,"project")))
+        }
+        result = put(result,"worktrees",trees)
+        if flag(req,"all") {
+            let recent = active.get("_recent") ?? saved.clone()
+            for k in ["last_device","last_config"] { result = put(result,k,field(recent,k)) }
+            if !string(saved,"error").is_empty() { result = put(result,"state_error",field(saved,"error")) }
+        }
+    } else {
+        result = request_launch(opts,active,route,targets,req)
+        if !string(result,"error").is_empty() { return result }
+    }
+    if field(row,"selector").is_str() { result = put(result,"worktree",field(row,"selector")) }
+    result
+}

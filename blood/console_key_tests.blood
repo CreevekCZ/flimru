@@ -1,0 +1,131 @@
+namespace flimru
+
+test "the eleven Rust shortcuts require exactly Ctrl and preserve the original letter" {
+    let ctrl = terminal.MOD_CTRL
+    let bindings: Vec<(u32,str)> = [('g',"focus"),('p',"menu"),('e',"select"),('s',"search"),
+        ('a',"toggle-animations"),('b',"previous"),('f',"forward"),('d',"devices"),
+        ('x',"stop-all"),('n',"add"),('w',"close")]
+    for (code, action) in bindings {
+        assert shortcut(code,ctrl) == action
+        for mods in [0u8,terminal.MOD_ALT,terminal.MOD_SHIFT,ctrl|terminal.MOD_ALT,ctrl|terminal.MOD_SHIFT] {
+            assert shortcut(code,mods).is_empty()
+        }
+        assert shortcut(code-32,ctrl).is_empty()
+    }
+    let v = example_console()
+    v.key('t',ctrl|terminal.MOD_ALT)
+    assert !v.exiting && string(v.pending[0],"text") == "\x1b\x14"
+    v.key('q',ctrl|terminal.MOD_ALT)
+    assert v.modal == "quit"
+    v.key(terminal.KEY_ENTER,ctrl)
+    assert v.modal.is_empty() && !v.exiting
+    v.key('q',ctrl)
+    v.key('t',ctrl)
+    assert v.exiting && !v.quit
+}
+
+test "selection from the toolbar has priority and stops on Esc without stopping Flutter" {
+    let v = example_console()
+    v.key('g',terminal.MOD_CTRL)
+    v.key('e',terminal.MOD_CTRL)
+    assert v.selecting && !v.toolbar
+    v.key(terminal.KEY_RIGHT,0)
+    v.key(terminal.KEY_HOME,0)
+    v.key(terminal.KEY_END,terminal.MOD_SHIFT)
+    v.key(terminal.KEY_ENTER,0)
+    assert v.copy == "ERROR: Alpha" && v.selecting
+    v.key(terminal.KEY_ESCAPE,0)
+    assert !v.selecting && v.pending.is_empty()
+    v.key('e',terminal.MOD_CTRL)
+    v.key('r',0)
+    assert !v.selecting && string(v.pending[0],"text") == "r" && v.pending.len() == 1
+    v.key('c',terminal.MOD_CTRL)
+    assert string(v.pending[1],"text") == "\x03" && v.modal.is_empty()
+}
+
+test "search owns controls and Ctrl+s edits the current query without recapture" {
+    let v = example_console()
+    v.key('s',terminal.MOD_CTRL)
+    v.paste("Alpha")
+    v.key(terminal.KEY_LEFT,0)
+    v.key(terminal.KEY_BACKSPACE,0)
+    assert v.query == "Alph"
+    v.key(terminal.KEY_ENTER,0)
+    v.key('x',terminal.MOD_CTRL)
+    v.key('a',terminal.MOD_CTRL)
+    v.key('e',terminal.MOD_CTRL)
+    assert !v.selecting && v.pending.is_empty() && !v.editing
+    v.key('s',terminal.MOD_CTRL)
+    assert v.query == "Alph" && v.editing
+    v.key('u',terminal.MOD_CTRL)
+    assert v.query.is_empty()
+    v.key(terminal.KEY_ESCAPE,0)
+    assert v.review && !v.editing
+    v.key(terminal.KEY_ESCAPE,0)
+    assert !v.review
+    v.goto("Devices")
+    v.key('/',0)
+    v.key('x',terminal.MOD_CTRL)
+    assert v.filtering && v.pending.len() == 1 && string(v.pending[0],"control") == "stop"
+}
+
+test "wide continuation clicks do not copy, a returning drag does, and selection has a cell budget" {
+    let s = example_console()
+    s.response(view_request("screen"),parse(r#"{"version":2,"text":"界word","plain":"界word"}"#))
+    s.mouse(terminal.MOUSE_PRESS,0,2,4)
+    s.mouse(terminal.MOUSE_RELEASE,0,1,4)
+    assert s.copy.is_empty() && s.drag_origin.is_none()
+    s.mouse(terminal.MOUSE_PRESS,0,2,4)
+    s.mouse(terminal.MOUSE_DRAG,0,4,4)
+    s.mouse(terminal.MOUSE_RELEASE,0,1,4)
+    assert s.copy == "界"
+    s.key(terminal.KEY_ESCAPE,0)
+    s.width = 1000
+    s.height = 100
+    s.key('e',terminal.MOD_CTRL)
+    s.mouse(terminal.MOUSE_PRESS,0,2,4)
+    assert !s.selecting && !s.dragging
+}
+
+test "a locked legacy sibling blocks a grouped start without modifying any other owner" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("flimru-legacy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let sibling = "/work/feature"
+        let digest = path_hash(sibling)
+        let path = "$base/${digest[0..32]}.lock"
+        let trees = list([put(.Null,"workspace",.Str(sibling))])
+        assert !older_owner(base,"git:group","/work/main",trees)
+        let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?
+        assert older_owner(base,"git:group","/work/main",trees)
+        assert !older_owner(base,"git:other","/work/other",.Null)
+        assert std.sys.Fs.exists(path)?
+    }
+}
+
+test "selection joins soft wraps, trims only the physical tail and rejects more than 128 KiB" {
+    let v = example_console()
+    v.width = 37
+    v.height = 14
+    v.terminal = vt.Terminal.new(v.body(),v.columns())
+    let line = "01234567890123456789012345678901  X"
+    v.terminal.feed_str("$line\r\nabc  \r\n")
+    v.mouse(terminal.MOUSE_PRESS,0,1,4)
+    v.mouse(terminal.MOUSE_RELEASE,0,12,6)
+    assert v.copy == "$line\nabc"
+    v.clear_selection()
+    v.copy = ""
+    let many = ""
+    for _ in 0..4096 { many.push("01234567890123456789012345678901\r\n") }
+    v.terminal.feed_str(many)
+    v.terminal.scroll(.Top)
+    v.mouse(terminal.MOUSE_PRESS,0,1,4)
+    v.terminal.scroll(.Bottom)
+    v.mouse(terminal.MOUSE_RELEASE,0,2,7)
+    assert v.copy.is_empty() && v.status.contains("128 KiB")
+    v.clear_selection()
+    assert v.terminal.viewport_offset() == v.terminal.scrollback_len()
+}

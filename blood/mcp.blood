@@ -1,0 +1,249 @@
+namespace flimru
+
+// Serde treats optional null fields as absent. Keep worktree strict to prevent
+// falling back to a different checkout, and reserve owner-only request fields.
+priv fn argument_keys(args: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    if args is .Object { keys, values:_ } {
+        for i in 0..keys.len() { names.push(keys[i].clone()) }
+    }
+    names.sort()
+    names
+}
+
+priv fn optional_argument(action: str, k: str) -> bool {
+    if action == "start" { return k == "entry" || k == "mode" || k == "config" || k == "config_index" || k == "flavor" }
+    if action == "history" { return k == "id" || k == "cursor" }
+    (action == "sessions" && k == "id") || (action == "logs" && k == "cursor")
+}
+
+priv fn bad_argument(v: std.json.Value, expected: str) -> str {
+    let kind = if expected == "usize" || expected == "u64" {
+        if v.as_i64().is_some() && v.encode() != "-0" { "value" } else { "type" }
+    } else { "type" }
+    let got = if v.is_str() { "string ${v.encode()}" }
+        else if v.is_bool() { "boolean `${v.encode()}`" }
+        else if v.is_null() { "null" }
+        else if v.is_array() { "sequence" }
+        else if v.is_object() { "map" }
+        else if v.encode() == "-0" { "floating point `-0.0`" }
+        else if v.as_i64().is_some() || v.as_u64().is_some() { "integer `${v.encode()}`" }
+        else { "floating point `${v.encode()}`" }
+    "invalid $kind: $got, expected $expected"
+}
+
+priv fn unknown_argument(action: str, key: str) -> str {
+    let expected = match action {
+        "sessions" => "`id`",
+        "control" => "`id` or `control`",
+        "targets" => "one of `worktree`, `show_incompatible`, `config_offset`",
+        "history" => "one of `id`, `worktree`, `cursor`, `limit`",
+        "logs" => "one of `id`, `cursor`, `limit`, `until`",
+        _ => "one of `worktree`, `device`, `config`, `config_index`, `entry`, `mode`, `flavor`",
+    }
+    "unknown field `$key`, expected $expected"
+}
+
+priv fn check_arguments(action: str, args: std.json.Value, cli: bool) -> str {
+    let schema: std.json.Value = .Null
+    for tool in array(schemas()) {
+        if string(tool,"name") == "flimru_$action" { schema = field(tool,"inputSchema"); break }
+    }
+    if schema.is_null() { return "Unknown MCP tool" }
+    if !args.is_object() { return "Tool arguments must be an object." }
+    if args.get_view("action").is_some() || args.get_view("until").is_some() { return "Unexpected tool argument." }
+    if args.get_view("worktree").is_some() && string(args,"worktree").trim().is_empty() {
+        return "Specify a non-empty worktree selector or omit worktree."
+    }
+    for k in argument_keys(args) {
+        let v = field(args,k)
+        let spec = field(field(schema,"properties"),k)
+        if spec.is_null() { return unknown_argument(action,k) }
+        if v.is_null() && optional_argument(action,k) { continue }
+        if k == "control" && !cli {
+            if !v.is_str() { return bad_argument(v,"enum Control") }
+            if !array(field(spec,"enum")).contains(v) {
+                return "unknown variant `${string(args,k)}`, expected one of `reload`, `restart`, `stop`, `help`, `devtools`, `toggle-animations`, `reconnect-animations`"
+            }
+        }
+        let kind = string(spec,"type")
+        if kind == "string" && !v.is_str() { return bad_argument(v,"a string") }
+        if kind == "boolean" && !v.is_bool() { return bad_argument(v,"a boolean") }
+        if kind == "integer" && v.as_u64().is_none() {
+            return bad_argument(v,if k == "cursor" { "u64" } else { "usize" })
+        }
+        if cli {
+            if number(args,k) < number(spec,"minimum") { return "Invalid $k" }
+            let choices = array(field(spec,"enum"))
+            if !choices.is_empty() && !choices.contains(v) { return "Invalid $k" }
+        }
+    }
+    for required in array(field(schema,"required")) {
+        let key = required.as_str() ?? ""
+        if args.get_view(key).is_none() { return "missing field `$key`" }
+    }
+    if field(args,"limit").as_u64() is .Some(n) && (n < 4 || n > 65536) {
+        return "Log limit must be between 4 and 65536 bytes."
+    }
+    if action == "start" && cli {
+        let custom = args.get_view("entry").is_some() || args.get_view("mode").is_some() || args.get_view("flavor").is_some()
+        let named = args.get_view("config").is_some()
+        let indexed = args.get_view("config_index").is_some()
+        if named && indexed { return "Choose config or config_index, not both." }
+        if custom && (named || indexed) { return "Use entry, mode or flavor separately from config and config_index." }
+    }
+    ""
+}
+
+pub fn validate_request(action: str, args: std.json.Value) -> str {
+    check_arguments(action,args,true)
+}
+
+priv fn tool_request(action: str, args: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("action",.Str(action.clone()))
+    let previous = ""
+    for k in argument_keys(args) {
+        if k == previous { continue }
+        previous = k.clone()
+        let v = field(args,k)
+        if !v.is_null() { out.push(k,v) }
+    }
+    out.finish()
+}
+
+// Rust's serde_json maps emit object keys in sorted order. Text-only MCP
+// clients see this serialization as the actual content of a tool result.
+priv fn mcp_ordered(v: std.json.Value) -> std.json.Value {
+    if v.is_object() {
+        let out = std.json.object()
+        for key in argument_keys(v) { out.push(key,mcp_ordered(field(v,key))) }
+        return out.finish()
+    }
+    if v is .List { items } {
+        let rows: Vec<std.json.Value> = []
+        for i in 0..items.len() { rows.push(mcp_ordered(items[i])) }
+        return list(rows)
+    }
+    v.clone()
+}
+
+pub struct Protocol {
+    version: str = "",
+    ready: bool = false,
+}
+
+priv fn rpc_error(id: std.json.Value, code: i64, message: str) -> std.json.Value {
+    parse("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"error\":{\"code\":$code,\"message\":${quote(message)}}}")
+}
+
+priv fn rpc(msg: std.json.Value, opts: std.json.Value, mut state: Protocol) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let id = field(msg, "id")
+    let method = string(msg, "method")
+    let notification = msg.get_view("id").is_none()
+    if string(msg, "jsonrpc") != "2.0" || !field(msg, "method").is_str()
+        || (!notification && !id.is_str() && id.as_u64().is_none() && (id.as_i64().is_none() || id.encode() == "-0")) {
+        return rpc_error(.Null, -32600, "Invalid JSON-RPC request")
+    }
+    if notification {
+        if method == "notifications/initialized" && !state.version.is_empty() { state.ready = true }
+        return .Null
+    }
+    let params = field(msg, "params")
+    let response: std.json.Value = parse("{}")
+    match method {
+        "initialize" => {
+            let .Some(v) = field(params, "protocolVersion").as_str() else {
+                return rpc_error(id, -32602, "A protocolVersion is required")
+            }
+            state.version = match v {
+                "2025-06-18" | "2025-03-26" | "2024-11-05" => v.clone(),
+                _ => "2025-11-25",
+            }
+            state.ready = false
+            response = parse(r#"{"serverInfo":{"name":"flimru","version":"0.3.1"},"capabilities":{"tools":{}}}"#)
+            response = put(response, "protocolVersion", .Str(state.version.clone()))
+            response = put(response, "instructions", .Str(INSTRUCTIONS))
+        },
+        "ping" => {},
+        "tools/list" | "tools/call" => {
+            if !state.ready { return rpc_error(id, -32002, "Initialize the MCP session first") }
+            if method == "tools/list" {
+                response = put(response, "tools", schemas())
+            } else {
+                let name = string(params, "name")
+                if !name.starts_with("flimru_") { return rpc_error(id, -32602, "Unknown MCP tool") }
+                let action = name[7..name.len()]
+                let args = params.get("arguments") ?? parse("{}")
+                let error = check_arguments(action,args,false)
+                if error == "Unknown MCP tool" { return rpc_error(id, -32602, error) }
+                let result = if error.is_empty() {
+                    if action == "history" && field(args,"id") == .Str("") { problem("Invalid saved run ID") }
+                    else { dispatch(opts,tool_request(action,args)) }
+                } else { problem(error) }
+                let failed = !string(result, "error").is_empty()
+                let text = if failed { string(result, "error") } else { mcp_ordered(result).encode() }
+                let item = put(parse("{\"type\":\"text\"}"), "text", .Str(text.clone()))
+                response = put(response, "content", list([item]))
+                if failed { response = put(response, "isError", .Bool(true)) }
+                else if state.version == "2025-11-25" || state.version == "2025-06-18" {
+                    response = put(response, "structuredContent", result)
+                }
+            }
+        },
+        _ => return rpc_error(id, -32601, "Method not found"),
+    }
+    put(put(parse("{\"jsonrpc\":\"2.0\"}"), "id", id), "result", response)
+}
+
+priv fn finite_numbers(v: std.json.Value) -> bool {
+    if v.is_number() { return v.as_f64().is_some() }
+    if v is .List { items } {
+        for i in 0..items.len() { if !finite_numbers(items[i]) { return false } }
+    }
+    if v is .Object { keys:_, values } {
+        for i in 0..values.len() { if !finite_numbers(values[i]) { return false } }
+    }
+    true
+}
+
+pub fn mcp_message(line: [u8], opts: std.json.Value, mut state: Protocol) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let options = std.json.ParseOptions { max_depth: 127, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(line,options) ?? return rpc_error(.Null,-32700,"Invalid JSON")
+    let msg = doc.to_value()
+    if !finite_numbers(msg) { return rpc_error(.Null,-32700,"Invalid JSON") }
+    rpc(msg,opts,mut state)
+}
+
+// read_until includes the LF when present. At EOF the synthetic terminator
+// below costs no wire bytes, so a final unterminated 32 KiB request is valid.
+pub fn mcp_fits(length: u64, eof: bool) -> bool {
+    length < 32768 || (eof && length == 32768)
+}
+
+pub fn serve(opts: std.json.Value) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let state = Protocol {}
+    let bytes = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    loop {
+        bytes.clear()
+        let n = std.sys.Stdio.read_in(mut bytes) ?? 0
+        if n == 0 && line.is_empty() { return 0 }
+        if n == 0 { bytes.push_byte(10) }
+        for b in bytes.view_of() {
+            if !mcp_fits(line.len(),n == 0) {
+                std.sys.Stdio.eprintln("Error: MCP message exceeded the size limit")
+                return 1
+            }
+            if b != 10 { line.push_byte(b) }
+            else {
+                let reply = mcp_message(line.view_of(),opts,mut state)
+                line.clear()
+                if !reply.is_null() {
+                    if !(std.sys.Stdio.write_out_or_broken_pipe("${reply.encode()}\n") ?? false) { return 0 }
+                }
+            }
+        }
+        if n == 0 { return 0 }
+    }
+}

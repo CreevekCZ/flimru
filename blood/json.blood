@@ -1,0 +1,55 @@
+namespace flimru
+
+
+pub fn parse(s: str) -> std.json.Value {
+    std.json.Value.parse(s) ?? .Null
+}
+
+pub fn quote(s: str) -> str {
+    std.json.encode(s)
+}
+
+pub fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+pub fn string(v: std.json.Value, key: str) -> str {
+    field(v, key).as_str() ?? ""
+}
+
+pub fn number(v: std.json.Value, key: str) -> u64 {
+    field(v, key).as_u64() ?? 0
+}
+
+pub fn flag(v: std.json.Value, key: str) -> bool {
+    field(v, key).as_bool() ?? false
+}
+
+pub fn problem(message: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("error", .Str(message.clone()))
+    o.finish()
+}
+
+pub fn put(v: std.json.Value, key: str, item: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { o.push(keys[i], values[i]) }
+        }
+    }
+    o.push(key, item)
+    o.finish()
+}
+
+pub fn array(v: std.json.Value) -> Vec<std.json.Value> {
+    let a: Vec<std.json.Value> = []
+    if v is .List { items } {
+        for i in 0..items.len() { a.push(items[i].clone()) }
+    }
+    a
+}
+
+pub fn list(items: Vec<std.json.Value>) -> std.json.Value {
+    .List(items.items.clone())
+}

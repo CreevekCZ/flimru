@@ -1,0 +1,247 @@
+namespace flimru
+
+// Reload only after two observations agree. A failed parse keeps the last usable presentation.
+priv fn watched_config(s: Viewer) -> str needs { std.sys.Fs } {
+    let path = string(field(s.catalog,"launch_file"),"path")
+    let body = std.sys.Fs.read_regular_bounded(path,4194304) ?? return "<unreadable>"
+    body.to_str() ?? "<invalid utf8>"
+}
+
+priv fn Viewer.resize(mut s: Viewer, w: u64, h: u64) {
+    s.width = w
+    s.height = h
+    if s.modal == "details" {
+        s.dialog_top = std.num.min(s.dialog_top,s.dialog_lines().len().saturating_sub(s.menu_height()))
+    }
+    s.clear_selection()
+    s.version = 0
+    s.terminal.resize(s.body(),s.columns())
+    let req = put(put(view_request("resize"),"rows",.from_u64(s.body())),"cols",.from_u64(s.columns()))
+    s.queue(move req)
+}
+
+priv fn Viewer.drain(mut s: Viewer, scans: std.sync.Channel<std.json.Value>, exports: ViewExports) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    while !s.pending.is_empty() {
+        let batch = std.mem.take(mut s.pending)
+        for req in batch {
+            let action = string(req,"action")
+            if action == "destinations" { s.destinations(req); continue }
+            if action == "export" { s.submit_export(exports); continue }
+            if action == "reload-all" { s.batch("reload"); continue }
+            if action == "restart-all" { s.batch("restart"); continue }
+            if action == "recapture" {
+                let fresh = put(view_request("screen"),"id",field(req,"id"))
+                let response = dispatch(s.opts,fresh)
+                s.response(fresh,response)
+                s.capture()
+                continue
+            }
+            if action == "targets" && !field(req,"cached_devices").is_array() {
+                // Resolve the checkout and SDK once before starting the scan.
+                // A refresh needs the full assessment only after devices arrive.
+                let lookup = put(req,"cached_devices",list([]))
+                if !s.catalog.is_null() { lookup = put(lookup,"all",.Bool(false)) }
+                let seed = dispatch(s.opts,lookup)
+                if !string(seed,"error").is_empty() {
+                    s.update_catalog(seed)
+                } else {
+                    if s.catalog.is_null() { s.update_catalog(seed) }
+                    else if field(s.catalog,"workspace") != field(seed,"workspace") || field(s.catalog,"worktree") != field(seed,"worktree") || field(s.catalog,"flutter") != field(seed,"flutter") {
+                        s.update_catalog(dispatch(s.opts,put(req,"cached_devices",list([]))))
+                    }
+                    // Catalogs may include private launch arguments. The worker needs only SDK identity.
+                    let scan = std.json.object()
+                    for key in ["workspace","worktree","flutter","flutter_prefix"] { scan.push(key,field(seed,key)) }
+                    let _ = scans.try_send(scan.finish())
+                }
+                continue
+            }
+            let answer = dispatch(s.opts,req)
+            s.response(req,answer)
+        }
+    }
+}
+
+priv fn Viewer.receive(mut s: Viewer, ev: terminal.Event, data: [u8]) {
+    match ev {
+        .Key { code,mods,kind,key:_,us_key:_ } => {
+            if kind != terminal.KEY_RELEASE { s.key(code,mods) }
+        },
+        .Paste { span } => {
+            let start = span.off.to_u64()
+            let end = start + span.len.to_u64()
+            if end <= data.len() { s.paste(std.text.from_utf8_slice(data[start..end]) ?? "") }
+        },
+        .Mouse { kind,button,col,row,mods:_,sub_x:_,sub_y:_ } => s.mouse(kind,button,col.to_u64(),row.to_u64()),
+        _ => {}
+    }
+}
+
+priv fn drive_screen(opts: std.json.Value, incoming: std.sync.Channel<std.json.Value>, outgoing: std.sync.Channel<std.json.Value>, exports: ViewExports) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let config = tui.RunConfig { title:"Flimru", mouse: !flag(opts,"no_mouse"), probes:false, kitty:false }
+    let h = tui.open_host(config)
+    defer { let _ = terminal.Host.close(move h) }
+    if !h.is_tty() { return 1 }
+    // Closing a controlling PTY detaches this viewer. Keep the owner and its runs alive.
+    let signals = std.sys.Signals.open([.Hup]) ?? return 1
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let caps = terminal.caps_from_env()
+    caps.color = .Truecolor
+    let ws = h.size()
+    let rt = tui.Runtime.new<u8>(ws.ws_col,ws.ws_row,.Dark,caps,config)
+    rt.note_host_size(ws)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let scratch: [u8;4096] = [0;4096]
+    let events: Vec<terminal.Event> = []
+    let jobs = Vec.new_linear<CopyJob>()
+    defer cancel_copy(move jobs)
+    let s = Viewer.new(opts)
+    let active = string(opts,"last_active")
+    let focused = active.clone()
+    s.resize(rt.cols.to_u64(),rt.rows.to_u64())
+    s.queue(view_request("sessions"))
+    s.reload(.Devices)
+    s.drain(incoming,exports)
+    for i in 0..s.sessions.len() {
+        if string(s.sessions[i],"id") == active { s.pick_tab(i); break }
+    }
+    let observed = watched_config(s)
+    let applied = observed.clone()
+    let next_watch: u64 = 0
+    let next_sessions: u64 = 0
+    let next_frame: u64 = 0
+    let next_edge: u64 = 0
+    let interval = std.num.max(2,field(opts,"refresh_interval").as_u64() ?? 10) * 1000000000
+    let next_refresh = h.now()+interval
+    let blocked = false
+    let dirty = true
+    let result: u8 = 0
+    // poll with no events requested returns ready for HUP, ERR or an invalid fd.
+    while !s.exiting && std.os.term_poll(0,0,0) <= 0 {
+        if (std.sys.Signals.try_recv(signals) ?? .None).is_some() { break }
+        let now = h.now()
+        s.clock = std.time.wall_ns().to_u64()/1000000000
+        if s.poll_export(exports) { dirty = true }
+        if rt.cols.to_u64() != s.width || rt.rows.to_u64() != s.height {
+            s.resize(rt.cols.to_u64(),rt.rows.to_u64())
+            dirty = true
+        }
+        let covered = s.modal == "details" && (s.message == "Latest operation outcome" || s.message.ends_with("delivery report"))
+        let busy = s.review || covered || s.is_tree() || s.page == "Saved runs" || s.page == "Saved run"
+            || s.modal == "quit" || s.modal == "custom" || s.modal == "export"
+        if busy != blocked {
+            blocked = busy
+            s.queue(put(view_request("tick"),"blocked",.Bool(busy)))
+        }
+        if now >= next_watch {
+            let latest = watched_config(s)
+            if latest == observed && latest != applied {
+                applied = latest.clone()
+                s.reload(.Catalog)
+                dirty = true
+            }
+            observed = latest
+            next_watch = now+500000000
+        }
+        if now >= next_refresh { s.reload(.Devices); next_refresh = now+interval }
+        if outgoing.try_recv() is .Ok(value) {
+            if field(value,"workspace") == field(s.catalog,"workspace") && field(value,"worktree") == field(s.catalog,"worktree") && field(value,"flutter") == field(s.catalog,"flutter") {
+                if field(value,"devices").is_array() {
+                    let req = put(put(put(s.routed("targets"),"cached_devices",field(value,"devices")),"show_incompatible",.Bool(true)),"all",.Bool(true))
+                    s.queue(move req)
+                } else {
+                    s.catalog = put(s.catalog,"discovery_error",field(value,"discovery_error"))
+                    s.status = string(value,"discovery_error")
+                }
+                dirty = true
+            }
+        }
+        if now >= next_sessions {
+            let req = view_request("sessions")
+            let reply = dispatch(opts,req)
+            if !string(reply,"error").is_empty() { result = 1; break }
+            let runs = array(field(reply,"sessions"))
+            if runs != s.sessions { s.update_sessions(reply); dirty = true }
+            next_sessions = now+250000000
+        }
+        if s.dragging && s.drag_moved && s.edge != 0 && now >= next_edge {
+            s.terminal.scroll(.Delta(s.edge))
+            let p = s.point(s.cursor.col,if s.edge > 0 { 0u64 } else { s.body()-1 })
+            s.mark(p,true)
+            next_edge = now+75000000
+            dirty = true
+        }
+        if !s.pending.is_empty() { s.drain(incoming,exports); dirty = true }
+        if focused != s.id {
+            focused = s.id.clone()
+            let _ = dispatch(opts,put(view_request("focus"),"id",.Str(focused.clone())))
+        }
+        // A mouse press fixes the anchor before any selection exists in the VT.
+        // Keep this frame until the entire drag and its highlight have cleared.
+        if s.is_console() && !s.review && !s.dragging && s.modal != "export" && s.terminal.selection().is_none() && (!s.received || now >= next_frame) {
+            let req = put(put(view_request("screen"),"id",.Str(s.id.clone())),"version",.from_u64(s.version))
+            let reply = dispatch(opts,req)
+            if field(reply,"text").is_str() { s.response(req,reply); dirty = true }
+            next_frame = now+60000000
+        }
+        if !s.copy.is_empty() { s.clipboard(mut h,mut jobs,now); dirty = true }
+        if !jobs.is_empty_linear() {
+            let message = poll_copy(mut jobs,now)
+            if !message.is_empty() { s.report(message); dirty = true }
+        }
+        if rt.modes.want != 0 && !h.apply(mut rt.modes) { result = 1; break }
+        if dirty || rt.is_dirty() {
+            rt.mark_dirty()
+            let _ = rt.render_with_canvas(now,{ mut v => v.canvas("flimru") },{ _,_,mut g => s.draw(mut g) })
+            if !rt.flush(mut h) { break }
+            dirty = false
+        }
+        rt.compact_rx()
+        let deadline = rt.keys.wait_deadline(h.now()+40000000)
+        let ready = rt.poll_host(mut h,wake,deadline,mut scratch)
+        if ready < 0 { break }
+        events.clear()
+        step_input(mut rt,h.now(),mut events)
+        for ev in events {
+            s.receive(ev,rt.rx.view_of())
+            dirty = true
+            if s.exiting { break }
+            if !s.pending.is_empty() { s.drain(incoming,exports) }
+        }
+        // The entire queued burst belongs to the old catalog. A key after a new frame is fresh.
+        if s.fence && std.os.term_poll(0,std.os.POLLIN,0) == 0 { s.fence = false }
+    }
+    if s.quit { let _ = dispatch(opts,view_request("quit")) }
+    result
+}
+
+pub fn screen(opts: std.json.Value) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.tasks.Tasks } {
+    let destination = put(.Null,"workspace",field(opts,"project"))
+    let resolved = launch_settings(opts,destination)
+    if !string(resolved,"error").is_empty() { std.sys.Stdio.eprintln(string(resolved,"error")); return 1 }
+    let attached = dispatch(opts,view_request("attach"))
+    if !string(attached,"error").is_empty() { std.sys.Stdio.eprintln(string(attached,"error")); return 1 }
+    let connected = put(opts,"state",field(resolved,"state"))
+    let incoming = std.sync.Channel.new<std.json.Value>(1)
+    let outgoing = std.sync.Channel.new<std.json.Value>(1)
+    let exports = ViewExports.new()
+    let result = scope {
+        let writer = fork { exports.run() }
+        let worker = fork { discover_background(incoming,outgoing) }
+        let code = drive_screen(put(connected,"last_active",field(attached,"active")),incoming,outgoing,exports)
+        exports.close()
+        std.sync.Channel.close(incoming)
+        std.sync.Channel.close(outgoing)
+        std.tasks.Task.join_ok(move writer)
+        std.tasks.Task.join_ok(move worker)
+        code
+    }
+    ViewExports.release(move exports)
+    std.sync.Channel.release(move incoming)
+    std.sync.Channel.release(move outgoing)
+    let _ = dispatch(opts,view_request("detach"))
+    result
+}
