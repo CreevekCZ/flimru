@@ -1,6 +1,6 @@
 # Flimru behavior contract
 
-Reference is **Flimru 0.3.1** at `c5cb826c51c96afafe5b75f249768a7aafb1eb14` in the parent directory. Paths below are relative to that checkout. Keep the Rust tree, installed executable, live owners and user settings intact. The replacement must run independently. Use fake Flutter executables only in isolated tests. Compare output, child argv, environment, cwd, exit status, files and process lifetime. A similar screen alone cannot establish parity.
+Reference is **Flimru 0.3.1** at `c5cb826c51c96afafe5b75f249768a7aafb1eb14` in the [repository root](../..). Rust paths below are relative to that root. Keep the Rust tree, installed executable, live owners and user settings intact. The replacement must run independently. Use fake Flutter executables only in isolated tests. Compare output, child argv, environment, cwd, exit status, files and process lifetime. A similar screen alone cannot establish parity.
 
 **Intentional visual difference.** Blood uses a wine-red header, selected rows, focus borders and warm accents. Keep warning, error and success states distinct. Preserve terminal ANSI output and the original keyboard and pointer behavior.
 

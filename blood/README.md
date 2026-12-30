@@ -2,13 +2,31 @@
 
 A standalone Blood port of the Flimru 0.3.1 launcher, session owner, shell commands and MCP server. The Rust implementation remains in the parent directory for comparison. The app does not load or execute it.
 
-![Wine-red device picker captured from the Blood executable with a sample Orbit project](preview.png)
+![Wine-red device picker captured from the Blood executable with a sample Orbit project](docs/preview.png)
 
 The preview renders the truecolor cell data from a 106×23 tmux terminal. The test SDK supplied the fictional project and devices. The wine header, red focus border, highlighted row and warm text distinguish this build. Flutter output keeps its own ANSI colors.
 
+## Source map
+
+All directories share [one package](package.blood) and the `flimru` namespace. Start with [main.blood](main.blood) for CLI arguments and startup. Each feature keeps its native tests in `*_tests.blood` files.
+
+| Directory | Contents |
+| --- | --- |
+| [commands/](commands/) | Command dispatch, CLI help, JSON, MCP server and tool schemas |
+| [launch/](launch/) | Project and SDK resolution, device discovery, launch configurations and plans |
+| [tasks/](tasks/) | Pre-launch task dependencies and execution |
+| [worktrees/](worktrees/) | Checkout discovery, identity and launch validation |
+| [sessions/](sessions/) | Persistent owner, child PTYs, transcripts and VM Service animation control |
+| [storage/](storage/) | Settings, favorites and run history |
+| [ui/](ui/) | Viewer state, event loop, actions and rendering |
+| [ui/input/](ui/input/) | Keyboard, mouse, pickers and dialogs |
+| [ui/console/](ui/console/) | Log review, selection, clipboard and export |
+| [tests/](tests/) | Integration tests, compatibility fixtures and isolated builds |
+| [docs/](docs/) | [Behavior contract](docs/CONTEXT.md), [test results](docs/PARITY.md) and [disk use](docs/BUILD_SIZE.md) |
+
 ## Build from the repository root
 
-Use [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang and Git on PATH. On macOS use the selected Xcode command line tools. This build requires **macOS 14.4 or newer**. Linux x86-64 and ARM64 cross-links passed. Execution tests used Apple silicon macOS. See [platform checks](PARITY.md#platforms). Run the initial fetch with network access. The compiler checks the 14 packages against [package.lock](package.lock).
+Use [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang and Git on PATH. On macOS use the selected Xcode command line tools. This build requires **macOS 14.4 or newer**. Linux x86-64 and ARM64 cross-links passed. Execution tests used Apple silicon macOS. See [platform checks](docs/PARITY.md#platforms). Run the initial fetch with network access. The compiler checks the 14 packages against [package.lock](package.lock).
 
 ```sh
 cd blood
@@ -56,42 +74,12 @@ Favorites and saved history use the existing file formats and default directorie
 "$app" mcp --project "$project"
 ```
 
-The last command serves JSON-RPC over stdio. Configure a client with the absolute path to the Blood executable and arguments `["mcp", "--project", "/absolute/project"]`. No open terminal is required. The server exposes `flimru_sessions`, `flimru_targets`, `flimru_start`, `flimru_logs`, `flimru_history` and `flimru_control`. Use the selector from the target list on the matching start request. Keep session IDs and log cursors opaque. See the [original CLI and MCP guide](../docs/agents.md) and [port contract](CONTEXT.md).
+The last command serves JSON-RPC over stdio. Configure a client with the absolute path to the Blood executable and arguments `["mcp", "--project", "/absolute/project"]`. No open terminal is required. The server exposes `flimru_sessions`, `flimru_targets`, `flimru_start`, `flimru_logs`, `flimru_history` and `flimru_control`. Use the selector from the target list on the matching start request. Keep session IDs and log cursors opaque. See the [original CLI and MCP guide](../docs/agents.md) and [port contract](docs/CONTEXT.md).
 
 ## Repeat validation
 
-Run these commands from `blood/` after building. The Python drivers use only the standard library, private fixture workspaces, synthetic SDK processes and local PTYs. They do not start a Flutter application. The owner tests need Unix sockets and loopback networking.
+The [test guide](tests/README.md) covers keyboard and mouse input, session lifecycle, CLI and MCP comparisons, terminal fixtures and isolated builds. See [verified behavior and limits](docs/PARITY.md).
 
-```sh
-python3 tests/protocol.py .build/flimru
-python3 tests/viewer.py .build/flimru
-python3 -B tests/keyboard.py .build/flimru
-python3 -B tests/selection.py .build/flimru
-python3 tests/owner.py .build/flimru --vm --expiry --stress --retention
-python3 tests/owner.py .build/flimru --vm --direct --terminate
-```
-
-Optional comparison tests require the original checkout alongside this directory. The first takes a path to an existing reference executable. It uses read-only requests against the same sample project. The terminal harness needs Cargo and its test dependencies. It compiles the original terminal tests in a disposable directory. It copies one source constant and changes only the endpoint directory literal in the test copy so the test inspects the Blood socket. The original source stays unchanged. Use `--original-endpoint` to see the deliberate difference. All Flutter commands point to fixture SDKs. The ignored test uses a real Dart VM and a fixture service extension.
-
-```sh
-python3 tests/protocol.py .build/flimru --reference /absolute/path/to/rust/flimru
-python3 tests/rust_fixtures.py .build/flimru --test-threads=5
-FLUTTER_TUI_TEST_DART=/absolute/path/to/dart-sdk/bin/dart DART_SUPPRESS_ANALYTICS=true \
-  python3 tests/rust_fixtures.py .build/flimru --ignored --exact real_dart_vm_service_animation_shortcut_and_indicator
-python3 tests/footprint.py
-```
-
-The last command performs three measured builds in a temporary package copy, including a one-line edit inside that copy. It requires network access to fill an empty cache. It counts existing Rust artifacts without invoking Cargo. See [measurements](BUILD_SIZE.md) and [qualification results](PARITY.md).
-
-## Source map
-
-| Area | Blood sources |
-| --- | --- |
-| Commands, RPC, schemas and errors | main, help, mcp, schema, json |
-| Launch, device scan and tasks | catalog*, plan, tasks*, discovery |
-| Checkout identity and start validation | worktrees, checkout_guard, dispatch |
-| Owner, PTYs, transcripts and VM Service | owner, runtime*, animation |
-| Settings and private history | storage |
-| Terminal rendering, input and review | view, screen*, picker_keys, clipboard |
+## Terminal library
 
 Rendering uses the official [Blood TUI package](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/tui), its terminal grid and input support, plus Blood's PTY and VT packages. The [public OpenCode source inspected](https://github.com/anomalyco/opencode/tree/48847441809689c7e1362a3ac657a4d7a0034fa7) did not contain a published Blood implementation. Its reported rewrite's exact toolkit could not be verified. No custom terminal framework is required.

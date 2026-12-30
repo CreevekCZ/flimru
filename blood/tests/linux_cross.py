@@ -14,7 +14,9 @@ import subprocess
 import sys
 import tempfile
 
-PACKAGE = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+from package_sources import copy_package
+
 # https://packages.debian.org/trixie/{amd64,arm64}/{musl-dev,libgcc-14-dev}/download
 TARGETS = {
     "amd64": ("x86_64", 62, "a3f7d47e452129bb65aae201d6c115abf4d5d3efb136b38b7c6b4fa03ec065e9",
@@ -76,9 +78,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="flimru-linux-") as work:
         tmp = Path(work).resolve()
         src = tmp / "package"
-        src.mkdir()
-        for path in [*PACKAGE.glob("*.blood"), PACKAGE / "package.lock"]:
-            shutil.copyfile(path, src / path.name)
+        copy_package(src)
         env = dict(os.environ, CC=cc, BLOOD_LD=os.path.abspath(lld), TMPDIR=str(tmp),
                    PATH=os.path.dirname(os.path.abspath(lld)) + os.pathsep + os.environ["PATH"],
                    CLANG_MODULE_CACHE_PATH=str(tmp / "clang"), BLOOD_DB=str(tmp / "db"))

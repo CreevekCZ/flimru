@@ -9,7 +9,8 @@ import tempfile
 import time
 import sys
 
-PACKAGE = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+from package_sources import PACKAGE, copy_package
 
 
 def measure(label, root):
@@ -42,8 +43,7 @@ def main():
         project = tmp / 'flimru'
         build = project / '.build'
         build.mkdir(parents=True)
-        for src in [*PACKAGE.glob('*.blood'), PACKAGE / 'package.lock']:
-            shutil.copyfile(src, project / src.name)
+        copy_package(project)
         env = dict(os.environ, TMPDIR=str(tmp/'tmp'), BLOOD_DB=str(tmp/'db'),
                    XDG_CACHE_HOME=str(tmp/'cache'), BLOOD_PKG_CACHE=str(tmp/'packages'),
                    CLANG_MODULE_CACHE_PATH=str(tmp/'clang'))
